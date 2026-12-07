@@ -14,6 +14,7 @@ import { evaluateFeasibility } from './inventory-arb/feasibility-gate';
 import { stableTradeableAmount, peekStableAmount } from './inventory-arb/inventory-stability';
 import { executeArb } from './inventory-arb/executor';
 import { tryLockSymbol, unlockSymbol } from './inventory-arb/symbol-lock';
+import { CredentialBoundCache } from './inventory-arb/credential-cache';
 import { buildCandidate, rankCandidates, fetchCommonListings, EXCLUDED_STABLES } from './inventory-arb/candidate-scanner';
 import { summarizeCoinWallet } from './inventory-arb/wallet-info';
 import { multiArbWalletStatusService } from './multi-arb-wallet-status.service';
@@ -119,8 +120,8 @@ interface UpbitBundle {
 }
 
 class InventoryArbService {
-  private upbitClients = new Map<number, UpbitBundle>();
-  private bithumbClients = new Map<number, BithumbClient>();
+  private upbitClients = new CredentialBoundCache<UpbitBundle>();
+  private bithumbClients = new CredentialBoundCache<BithumbClient>();
 
   /** 에이전트가 사이클마다 호출 */
   async scanOnce(): Promise<void> {
@@ -728,26 +729,24 @@ class InventoryArbService {
 
   // ── 아래 헬퍼는 maker-taker-simulator-agent.ts 패턴을 그대로 따른다 ──
   private async getUpbit(userId: number): Promise<UpbitBundle> {
-    const cached = this.upbitClients.get(userId);
-    if (cached) return cached;
-    const cred = await mainPrisma.credential.findFirst({ where: { userId, exchange: 'upbit' } });
-    if (!cred) throw new Error(`Upbit credential not found: userId=${userId}`);
-    const creds = { accessKey: decrypt(cred.apiKey), secretKey: decrypt(cred.secretKey) };
-    // UpbitClient(오더북/잔고 조회용)와 UpbitService(ExchangeLeg 실주문용)를 같은 자격증명으로 각각 생성.
-    // UpbitClient 내부에 UpbitService가 있으나 private이라 재사용 불가 — 둘 다 상태 없는 HTTP 클라이언트라 무해.
-    const bundle: UpbitBundle = { client: new UpbitClient(creds), service: new UpbitService(creds) };
-    this.upbitClients.set(userId, bundle);
-    return bundle;
+    return this.upbitClients.get(
+      `upbit:${userId}`,
+      () => mainPrisma.credential.findFirst({ where: { userId, exchange: 'upbit' } }),
+      (cred) => {
+        const creds = { accessKey: decrypt(cred.apiKey), secretKey: decrypt(cred.secretKey) };
+        // UpbitClient(오더북/잔고 조회용)와 UpbitService(ExchangeLeg 실주문용)를 같은 자격증명으로 각각 생성.
+        // UpbitClient 내부에 UpbitService가 있으나 private이라 재사용 불가 — 둘 다 상태 없는 HTTP 클라이언트라 무해.
+        return { client: new UpbitClient(creds), service: new UpbitService(creds) };
+      },
+    );
   }
 
   private async getBithumb(userId: number): Promise<BithumbClient> {
-    const cached = this.bithumbClients.get(userId);
-    if (cached) return cached;
-    const cred = await mainPrisma.credential.findFirst({ where: { userId, exchange: 'bithumb' } });
-    if (!cred) throw new Error(`Bithumb credential not found: userId=${userId}`);
-    const c = new BithumbClient({ accessKey: decrypt(cred.apiKey), secretKey: decrypt(cred.secretKey) });
-    this.bithumbClients.set(userId, c);
-    return c;
+    return this.bithumbClients.get(
+      `bithumb:${userId}`,
+      () => mainPrisma.credential.findFirst({ where: { userId, exchange: 'bithumb' } }),
+      (cred) => new BithumbClient({ accessKey: decrypt(cred.apiKey), secretKey: decrypt(cred.secretKey) }),
+    );
   }
 
   private buildLegs(opp: SpreadOpportunity, upbit: UpbitService, bithumb: BithumbClient): { buyLeg: ExchangeLeg; sellLeg: ExchangeLeg } {
