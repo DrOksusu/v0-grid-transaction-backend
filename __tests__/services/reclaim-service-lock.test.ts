@@ -8,7 +8,7 @@ jest.mock('../../src/config/database', () => ({
   __esModule: true,
   default: {
     user: { findFirst: jest.fn(async () => ({ id: 2 })) },
-    credential: { findFirst: jest.fn(async () => ({ apiKey: 'k', secretKey: 's' })) },
+    credential: { findFirst: jest.fn(async () => ({ apiKey: 'k', secretKey: 's', updatedAt: new Date(0) })) },
     arbReclaimConfig: {
       upsert: jest.fn(async () => ({
         enabled: true, killSwitch: false, minNetPct: 0.5, maxOrderKrw: 200000,

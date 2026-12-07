@@ -7,6 +7,7 @@ import { UpbitLeg, BithumbLeg, type ExchangeLeg } from '../exchange-leg';
 import { fetchOrderbookDepth, fetchUpbitDepthBatch } from '../inventory-arb/orderbook-depth';
 import { inventoryArbService } from '../inventory-arb.service';
 import { tryLockSymbol, unlockSymbol } from '../inventory-arb/symbol-lock';
+import { CredentialBoundCache } from '../inventory-arb/credential-cache';
 import { selectReclaimTargets } from './target-selector';
 import { shouldReclaim, RECLAIM_FEE_BPS } from './net';
 import { computeReclaimQty } from './sizing';
@@ -24,8 +25,8 @@ function kstDayStart(): Date {
 }
 
 class ReclaimService {
-  private upbitLegs = new Map<number, ExchangeLeg>();
-  private bithumbLegs = new Map<number, ExchangeLeg>();
+  private upbitLegs = new CredentialBoundCache<ExchangeLeg>();
+  private bithumbLegs = new CredentialBoundCache<ExchangeLeg>();
   private upbitMarketsCache: { at: number; set: Set<string> } | null = null;
 
   private async adminUserId(): Promise<number | null> {
@@ -35,18 +36,17 @@ class ReclaimService {
   }
 
   private async getLegs(userId: number): Promise<{ upbit: ExchangeLeg; bithumb: ExchangeLeg }> {
-    if (!this.upbitLegs.has(userId)) {
-      const c = await mainPrisma.credential.findFirst({ where: { userId, exchange: 'upbit' } });
-      if (!c) throw new Error('upbit cred 없음');
-      const creds = { accessKey: decrypt(c.apiKey), secretKey: decrypt(c.secretKey) };
-      this.upbitLegs.set(userId, new UpbitLeg(new UpbitService(creds)));
-    }
-    if (!this.bithumbLegs.has(userId)) {
-      const c = await mainPrisma.credential.findFirst({ where: { userId, exchange: 'bithumb' } });
-      if (!c) throw new Error('bithumb cred 없음');
-      this.bithumbLegs.set(userId, new BithumbLeg(new BithumbClient({ accessKey: decrypt(c.apiKey), secretKey: decrypt(c.secretKey) })));
-    }
-    return { upbit: this.upbitLegs.get(userId)!, bithumb: this.bithumbLegs.get(userId)! };
+    const upbit = await this.upbitLegs.get(
+      `upbit:${userId}`,
+      () => mainPrisma.credential.findFirst({ where: { userId, exchange: 'upbit' } }),
+      (c) => new UpbitLeg(new UpbitService({ accessKey: decrypt(c.apiKey), secretKey: decrypt(c.secretKey) })),
+    );
+    const bithumb = await this.bithumbLegs.get(
+      `bithumb:${userId}`,
+      () => mainPrisma.credential.findFirst({ where: { userId, exchange: 'bithumb' } }),
+      (c) => new BithumbLeg(new BithumbClient({ accessKey: decrypt(c.apiKey), secretKey: decrypt(c.secretKey) })),
+    );
+    return { upbit, bithumb };
   }
 
   private async upbitMarkets(): Promise<Set<string>> {
