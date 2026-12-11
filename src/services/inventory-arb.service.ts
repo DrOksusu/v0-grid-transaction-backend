@@ -36,6 +36,20 @@ export function isRoamKakaoEnabled(value: string | undefined = process.env.ROAM_
   return value === 'true';
 }
 
+/**
+ * executeArb 가격 보호 입력 — 업비트 다리를 감지 최악가 지정가 IOC로 발주해 depth 사이징 수량을
+ * 여러 호가에 걸쳐 체결한다 (#137: best IOC는 1호가만 체결 → 부분정리 손실). 빗썸은 미구현이라 시장가 유지.
+ * KRW_ARB_UPBIT_LIMIT_IOC='false'면 undefined(기존 best IOC, 긴급 롤백용).
+ */
+export function buildKrwProtect(
+  buyPrice: number,
+  sellPrice: number,
+  value: string | undefined = process.env.KRW_ARB_UPBIT_LIMIT_IOC,
+): { buyLimitPrice: number; sellLimitPrice: number } | undefined {
+  if (value === 'false') return undefined;
+  return { buyLimitPrice: buyPrice, sellLimitPrice: sellPrice };
+}
+
 export function buildEmergencyMessage(symbol: string, imbalanceQty: number, note: string): string {
   return `🚨 재고형 아비 flatten 실패 — ${symbol} 방향노출 ${imbalanceQty} 잔존!\n봇 killSwitch ON + 정지됨. 수동 확인 필요.\n(${note})`;
 }
@@ -312,6 +326,7 @@ class InventoryArbService {
         buyLeg, sellLeg, symbol, qty: feas.qty,
         buyPrice: opp.buyPrice, sellPrice: opp.sellPrice, fallbackMode: 'market_flatten',
         flattenBuyRefPrice: sellExchangeBestAsk,
+        protect: buildKrwProtect(opp.buyPrice, opp.sellPrice),
       });
       // persistResult에 실제 코인 심볼을 덮어쓴 봇 객체 전달 — flatten_failed 긴급 카톡/알림이
       // sentinel('__MANUAL__') 대신 실제 코인을 명시하도록. bot.id는 그대로라 FK/업데이트는 sentinel에 귀속.
@@ -589,6 +604,7 @@ class InventoryArbService {
       buyLeg, sellLeg, symbol: bot.symbol, qty: feas.qty,
       buyPrice: opp.buyPrice, sellPrice: opp.sellPrice, fallbackMode: bot.fallbackMode,
       flattenBuyRefPrice: sellExchangeBestAsk,
+      protect: buildKrwProtect(opp.buyPrice, opp.sellPrice),
     });
 
     // 10. 결과 기록 + 후처리
