@@ -37,7 +37,7 @@ export interface ExchangeLeg {
   /**
    * 지정가 IOC 매수 (가격 보호). limitPrice보다 비싸게 체결되지 않고,
    * 즉시 체결 가능한 만큼만 채운 뒤 잔량은 자동 취소된다. null = 체결 없음.
-   * USDT권 leg(Gate/MEXC/Binance)만 구현 — 미구현 거래소는 executor가 시장가로 폴백.
+   * USDT권 leg(Gate/MEXC/Binance)와 업비트가 구현 — 미구현 거래소(빗썸 등)는 executor가 시장가로 폴백.
    */
   buyLimitIoc?(
     symbol: string,
@@ -162,6 +162,62 @@ export class UpbitLeg implements ExchangeLeg {
       filledQty,
       grossKrw: extractKrw(effectiveResp),
       feeKrw: parseFloat(effectiveResp?.paid_fee || '0'),
+    };
+  }
+
+  /**
+   * 지정가 IOC 매수 — limitPrice 이하 호가를 여러 단계 한 번에 체결 (#137).
+   * best IOC(buyIoc)는 최우선 1호가만 체결해 depth 사이징 수량에 미달한다.
+   */
+  async buyLimitIoc(
+    symbol: string,
+    quantity: number,
+    limitPrice: number,
+  ): Promise<{ filledQty: number; grossKrw: number; feeKrw: number } | null> {
+    return this.limitIoc('bid', symbol, quantity, limitPrice);
+  }
+
+  /** 지정가 IOC 매도 — limitPrice 이상 호가를 여러 단계 한 번에 체결 (#137) */
+  async sellLimitIoc(
+    symbol: string,
+    quantity: number,
+    limitPrice: number,
+  ): Promise<{ filledQty: number; grossKrw: number; feeKrw: number } | null> {
+    return this.limitIoc('ask', symbol, quantity, limitPrice);
+  }
+
+  private async limitIoc(
+    side: 'bid' | 'ask',
+    symbol: string,
+    quantity: number,
+    limitPrice: number,
+  ): Promise<{ filledQty: number; grossKrw: number; feeKrw: number } | null> {
+    if (quantity * limitPrice < 5000) return null; // 업비트 최소 주문금액
+    const resp = await this.upbit.placeLimitOrder(`KRW-${symbol}`, side, {
+      // 소수 가격(예: 0.0000005)이 지수 표기로 나가지 않게 고정 소수 → 뒤 0 제거
+      price: limitPrice.toFixed(8).replace(/\.?0+$/, ''),
+      volume: String(quantity),
+      ioc: true,
+    });
+
+    // 발주 응답은 체결 반영 전(state=wait)일 수 있어 최종 상태(done/cancel)를 조회로 확정한다.
+    let order: any = null;
+    for (let i = 0; i < 5; i++) {
+      order = await this.upbit.getOrder(resp.uuid);
+      if (order?.state === 'done' || order?.state === 'cancel') break;
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    if (order?.state !== 'done' && order?.state !== 'cancel') {
+      // 체결량을 확정할 수 없으면 추정하지 않고 던진다 — executor가 터미널(수동 확인)로 처리
+      throw new Error(`업비트 지정가 IOC 체결 상태 미확정 (state=${order?.state ?? 'unknown'})`);
+    }
+
+    const filledQty = parseFloat(order.executed_volume || '0');
+    if (filledQty === 0) return null;
+    return {
+      filledQty,
+      grossKrw: extractKrw(order),
+      feeKrw: parseFloat(order.paid_fee || '0'),
     };
   }
 

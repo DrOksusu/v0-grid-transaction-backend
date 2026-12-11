@@ -401,7 +401,7 @@ export class UpbitService {
   async placeLimitOrder(
     market: string,
     side: 'bid' | 'ask',
-    params: { price?: string; volume?: string; postOnly?: boolean }
+    params: { price?: string; volume?: string; postOnly?: boolean; ioc?: boolean }
   ): Promise<UpbitOrderResponse> {
     await throttleOrderApi();
 
@@ -432,6 +432,8 @@ export class UpbitService {
     if (params.price) body.price = params.price;
     if (params.volume) body.volume = params.volume;
     if (params.postOnly) body.time_in_force = 'post_only';
+    // 지정가 IOC: 지정가 이내로 즉시 체결 가능한 만큼(여러 호가) 채우고 잔량 자동 취소
+    else if (params.ioc) body.time_in_force = 'ioc';
 
     const queryString = new URLSearchParams(body as any).toString();
 
