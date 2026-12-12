@@ -85,7 +85,7 @@ async function executeWithRetry<T>(
  * 가격대별 틱 사이즈에 맞게 가격을 반올림
  * https://docs.upbit.com/kr/docs/krw-market-info
  */
-function roundToTickSize(price: number): number {
+export function upbitTickSize(price: number): number {
   let tickSize: number;
 
   if (price >= 2000000) {
@@ -118,8 +118,12 @@ function roundToTickSize(price: number): number {
     tickSize = 0.00001;   // 0.01원 미만
   }
 
+  return tickSize;
+}
+
+function roundToTickSize(price: number): number {
   // 부동소수점 오차 방지를 위해 정수 연산 후 다시 나누기
-  const multiplier = 1 / tickSize;
+  const multiplier = 1 / upbitTickSize(price);
   return Math.round(price * multiplier) / multiplier;
 }
 

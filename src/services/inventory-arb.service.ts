@@ -4,7 +4,7 @@
 // - 봇별 in-flight 락으로 동시 중복 실행 방지
 import mainPrisma from '../config/database';
 import { decrypt } from '../utils/encryption';
-import { UpbitService } from './upbit.service';
+import { UpbitService, upbitTickSize } from './upbit.service';
 import { UpbitClient } from './exchange/upbit-client';
 import { BithumbClient } from './exchange/bithumb-client';
 import { UpbitLeg, BithumbLeg, type ExchangeLeg } from './exchange-leg';
@@ -36,18 +36,39 @@ export function isRoamKakaoEnabled(value: string | undefined = process.env.ROAM_
   return value === 'true';
 }
 
+// 업비트+빗썸 왕복 taker 수수료 근사(각 ~5bps).
+const KRW_ROUNDTRIP_FEE_BPS = 10;
+// 지정가 완화 시 보장할 최소 순차익(bps) 기본값 — KRW_ARB_LIMIT_MIN_NET_BPS로 조정
+const DEFAULT_LIMIT_MIN_NET_BPS = 30;
+
+// 업비트 호가 단위로 올림/내림 (부동소수점 오차 방지 epsilon)
+function toUpbitTick(price: number, mode: 'ceil' | 'floor'): number {
+  const multiplier = 1 / upbitTickSize(price);
+  const scaled = price * multiplier;
+  return (mode === 'ceil' ? Math.ceil(scaled - 1e-9) : Math.floor(scaled + 1e-9)) / multiplier;
+}
+
 /**
- * executeArb 가격 보호 입력 — 업비트 다리를 감지 최악가 지정가 IOC로 발주해 depth 사이징 수량을
+ * executeArb 가격 보호 입력 — 업비트 다리를 지정가 IOC로 발주해 depth 사이징 수량을
  * 여러 호가에 걸쳐 체결한다 (#137: best IOC는 1호가만 체결 → 부분정리 손실). 빗썸은 미구현이라 시장가 유지.
+ * 지정가는 감지가에 딱 맞추지 않고 "반대편 가격 + 왕복 수수료 + 최소 순차익"까지 완화한다
+ * (#139: 감지가 그대로면 호가가 한 틱만 밀려도 0체결 → 반대편 체결분 전량 정리). 감지가보다 불리해지지는 않게 clamp.
  * KRW_ARB_UPBIT_LIMIT_IOC='false'면 undefined(기존 best IOC, 긴급 롤백용).
  */
 export function buildKrwProtect(
   buyPrice: number,
   sellPrice: number,
   value: string | undefined = process.env.KRW_ARB_UPBIT_LIMIT_IOC,
+  minNetBpsValue: string | undefined = process.env.KRW_ARB_LIMIT_MIN_NET_BPS,
 ): { buyLimitPrice: number; sellLimitPrice: number } | undefined {
   if (value === 'false') return undefined;
-  return { buyLimitPrice: buyPrice, sellLimitPrice: sellPrice };
+  const parsed = minNetBpsValue === undefined || minNetBpsValue === '' ? NaN : Number(minNetBpsValue);
+  const minNetBps = Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_LIMIT_MIN_NET_BPS;
+  const factor = 1 + (KRW_ROUNDTRIP_FEE_BPS + minNetBps) / 10000;
+  return {
+    buyLimitPrice: Math.max(buyPrice, toUpbitTick(sellPrice / factor, 'floor')),
+    sellLimitPrice: Math.min(sellPrice, toUpbitTick(buyPrice * factor, 'ceil')),
+  };
 }
 
 export function buildEmergencyMessage(symbol: string, imbalanceQty: number, note: string): string {
@@ -78,8 +99,7 @@ const roamCooldownUntil = new Map<string, number>(); // symbol -> 재실행 가�
 const roamNotifyAt = new Map<string, number>(); // symbol -> 마지막 감지 카톡 시각(ms)
 
 // USDT 봇과 파라미터 통일(2026-09-24): 봇 임계값은 순차익(net) % 기준.
-// 업비트+빗썸 왕복 taker 수수료 근사(각 ~5bps). net ≥ thresholdPct% 를 gross 게이트로 환산할 때 더함.
-const KRW_ROUNDTRIP_FEE_BPS = 10;
+// net ≥ thresholdPct% 를 gross 게이트로 환산할 때 KRW_ROUNDTRIP_FEE_BPS를 더함.
 // thresholdPct(net %) → detectOpportunity/feasibility에 넘길 gross bps 임계
 function netThresholdToGrossBps(thresholdPct: number): number {
   return Math.round(thresholdPct * 100 + KRW_ROUNDTRIP_FEE_BPS);
