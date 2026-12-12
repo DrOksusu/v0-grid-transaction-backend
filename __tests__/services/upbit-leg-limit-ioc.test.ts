@@ -68,8 +68,24 @@ describe('UpbitLeg 지정가 IOC', () => {
 });
 
 describe('buildKrwProtect', () => {
-  it('기본(ON): 감지 최악가를 그대로 지정가로 전달', () => {
-    expect(buildKrwProtect(3795, 3832, undefined)).toEqual({ buyLimitPrice: 3795, sellLimitPrice: 3832 });
+  // #139: 감지가에 딱 맞추면 한 틱만 밀려도 0체결 → 반대편 가격 + 수수료(10bp) + 최소 순차익(기본 30bp)까지 완화
+  it('기본(ON): 지정가를 손익분기+최소 순차익까지 완화하고 업비트 호가 단위에 맞춘다', () => {
+    // 매도 하한 3795×1.004=3810.18 → 올림 3811 / 매수 상한 3832÷1.004=3816.73 → 내림 3816
+    expect(buildKrwProtect(3795, 3832, undefined, undefined)).toEqual({ buyLimitPrice: 3816, sellLimitPrice: 3811 });
+  });
+
+  it('소수 호가 단위(1~10원=0.01원)에도 맞춘다 — TFUEL #1772', () => {
+    expect(buildKrwProtect(9.726, 9.83, undefined, undefined)).toEqual({ buyLimitPrice: 9.79, sellLimitPrice: 9.77 });
+  });
+
+  it('완화 여지가 없으면 감지가보다 불리해지지 않는다(clamp)', () => {
+    expect(buildKrwProtect(3800, 3810, undefined, undefined)).toEqual({ buyLimitPrice: 3800, sellLimitPrice: 3810 });
+  });
+
+  it('KRW_ARB_LIMIT_MIN_NET_BPS로 최소 순차익 조정, 잘못된 값은 기본 30bp', () => {
+    expect(buildKrwProtect(3795, 3832, undefined, '0')).toEqual({ buyLimitPrice: 3828, sellLimitPrice: 3799 });
+    expect(buildKrwProtect(3795, 3832, undefined, 'abc')).toEqual({ buyLimitPrice: 3816, sellLimitPrice: 3811 });
+    expect(buildKrwProtect(3795, 3832, undefined, '-5')).toEqual({ buyLimitPrice: 3816, sellLimitPrice: 3811 });
   });
 
   it("KRW_ARB_UPBIT_LIMIT_IOC='false' → undefined (기존 best IOC 롤백)", () => {
