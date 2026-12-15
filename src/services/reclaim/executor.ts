@@ -1,4 +1,5 @@
 import type { ExchangeLeg } from '../exchange-leg';
+import { toUpbitTick } from '../upbit.service';
 
 export interface ReclaimExecInput {
   bithumbLeg: ExchangeLeg;
@@ -16,8 +17,9 @@ export interface ReclaimExecResult {
   buyFilled: number;
   sellGrossKrw: number;
   buyGrossKrw: number;
-  feeKrw: number;
-  netKrw: number;
+  feeKrw: number;       // 왕복분 수수료(매도 수수료는 매수된 수량 비율만큼)
+  netKrw: number;       // 왕복분 순손익 — 팔고 못 산 금액은 이익이 아니므로 제외
+  unmatchedKrw: number; // 팔고 못 산 수량의 매도 순대금(현금 보유)
   status: 'filled' | 'partial' | 'failed';
   note: string;
 }
@@ -34,7 +36,8 @@ const BALANCED_REL_TOL = 0.005; // 매도 대비 매수량 상대차 0.5% 이내
  *    - maxLossBps=0(기본): 지출 ≤ 매도 순대금 → **순손익 ≥ 0 보장**(불리하게 움직여도 손실 없음, 수수료는 코인 감소로).
  *    - maxLossBps>0(임계 음수 설정): 그만큼 손실을 허용해 **전량 되돌림** → 수수료만큼 net이 음수로 찍힘(손실은 상한으로 bounded).
  *
- * 사이징이 최우선호가 물량 이내 + 업비트 최유리 IOC 가격보호라 호가창 walk 슬리피지 최소.
+ * 업비트 매수는 본전가 지정가 IOC — 최유리(best) IOC는 1호가만 체결해 그 줄 물량이 줄면 부분체결이 됐다(#141).
+ * 본전가 이내 여러 호가를 체결하고, 본전가가 현재 호가보다 낮으면 호가에 예산 한도 수량만 주문한다.
  */
 export async function executeReclaim(i: ReclaimExecInput): Promise<ReclaimExecResult> {
   // 1) 빗썸 매도 먼저
@@ -45,7 +48,7 @@ export async function executeReclaim(i: ReclaimExecInput): Promise<ReclaimExecRe
   if (!(sell.filledQty > EPS)) {
     return {
       sellFilled: 0, buyFilled: 0, sellGrossKrw: 0, buyGrossKrw: 0,
-      feeKrw: sell.feeKrw, netKrw: 0, status: 'failed',
+      feeKrw: sell.feeKrw, netKrw: 0, unmatchedKrw: 0, status: 'failed',
       note: '빗썸 매도 미체결 — 업비트 매수 스킵',
     };
   }
@@ -61,15 +64,25 @@ export async function executeReclaim(i: ReclaimExecInput): Promise<ReclaimExecRe
   let buyRes: Awaited<ReturnType<ExchangeLeg['buyIoc']>> = null;
   let buyErr = '';
   try {
-    buyRes = await i.upbitLeg.buyIoc(i.symbol, sell.filledQty, i.upbitAsk, budget);
+    if (i.upbitLeg.buyLimitIoc) {
+      const spendBeforeFee = spendableKrw / (1 + buyFeeBps / 10000);
+      const limitPrice = Math.max(toUpbitTick(spendBeforeFee / sell.filledQty, 'floor'), i.upbitAsk);
+      const buyQty = Math.min(sell.filledQty, Math.floor((spendBeforeFee / limitPrice) * 1e8) / 1e8);
+      buyRes = await i.upbitLeg.buyLimitIoc(i.symbol, buyQty, limitPrice);
+    } else {
+      buyRes = await i.upbitLeg.buyIoc(i.symbol, sell.filledQty, i.upbitAsk, budget);
+    }
   } catch (e: any) {
     buyErr = String(e?.message ?? e).slice(0, 200);
     console.error(`[Reclaim] ${i.symbol} 업비트 매수 예외(매도 ${sell.filledQty} 체결됨):`, buyErr);
   }
   const buy = buyRes ?? { filledQty: 0, grossKrw: 0, feeKrw: 0 };
 
-  const feeKrw = sell.feeKrw + buy.feeKrw;
-  const netKrw = sell.grossKrw - buy.grossKrw - feeKrw;
+  // 손익은 실제 왕복분(매수된 수량 비율)만 — 팔고 못 산 금액은 현금으로 남았을 뿐 이익이 아니다
+  const matchedRatio = Math.min(1, buy.filledQty / sell.filledQty);
+  const feeKrw = sell.feeKrw * matchedRatio + buy.feeKrw;
+  const netKrw = sell.grossKrw * matchedRatio - buy.grossKrw - feeKrw;
+  const unmatchedKrw = (sell.grossKrw - sell.feeKrw) * (1 - matchedRatio);
   // 거래소 수량 정밀도(코인별 소수자릿수 반올림)와 수수료 코인차감 때문에 매수량이 매도량과
   // 비트 단위로 똑같을 일은 거의 없다. 절대 일치(EPS)로 보면 사실상 전량 되돌린 건도 전부 '부분'이 됨.
   // → 상대 허용오차 0.5% 이내면 '체결'(전량 되돌림)로 간주. 진짜 부분체결(gap 큰 경우)만 '부분'.
@@ -81,7 +94,7 @@ export async function executeReclaim(i: ReclaimExecInput): Promise<ReclaimExecRe
   return {
     sellFilled: sell.filledQty, buyFilled: buy.filledQty,
     sellGrossKrw: sell.grossKrw, buyGrossKrw: buy.grossKrw,
-    feeKrw, netKrw, status,
-    note: `sell ${sell.filledQty}/buy ${buy.filledQty}${buyErr ? ` | buyErr=${buyErr}` : ''}`,
+    feeKrw, netKrw, unmatchedKrw, status,
+    note: `sell ${sell.filledQty}/buy ${buy.filledQty}${status === 'partial' ? ` | 미매수 현금 ${Math.round(unmatchedKrw)}원` : ''}${buyErr ? ` | buyErr=${buyErr}` : ''}`,
   };
 }

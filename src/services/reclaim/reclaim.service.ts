@@ -151,7 +151,7 @@ class ReclaimService {
           data: {
             userId, symbol: sym, qty, bithumbSellPrice: bt.bid, upbitBuyPrice: up.ask,
             sellFilled: r.sellFilled, buyFilled: r.buyFilled,
-            grossKrw: Math.round(r.sellGrossKrw - r.buyGrossKrw), feeKrw: Math.round(r.feeKrw), netKrw: Math.round(r.netKrw),
+            grossKrw: Math.round(r.netKrw + r.feeKrw), feeKrw: Math.round(r.feeKrw), netKrw: Math.round(r.netKrw),
             status: r.status, note: r.note,
           },
         });

@@ -121,6 +121,13 @@ export function upbitTickSize(price: number): number {
   return tickSize;
 }
 
+/** 업비트 호가 단위로 올림/내림 (부동소수점 오차 방지 epsilon) */
+export function toUpbitTick(price: number, mode: 'ceil' | 'floor'): number {
+  const multiplier = 1 / upbitTickSize(price);
+  const scaled = price * multiplier;
+  return (mode === 'ceil' ? Math.ceil(scaled - 1e-9) : Math.floor(scaled + 1e-9)) / multiplier;
+}
+
 function roundToTickSize(price: number): number {
   // 부동소수점 오차 방지를 위해 정수 연산 후 다시 나누기
   const multiplier = 1 / upbitTickSize(price);

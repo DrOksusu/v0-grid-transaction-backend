@@ -4,7 +4,7 @@
 // - 봇별 in-flight 락으로 동시 중복 실행 방지
 import mainPrisma from '../config/database';
 import { decrypt } from '../utils/encryption';
-import { UpbitService, upbitTickSize } from './upbit.service';
+import { UpbitService, toUpbitTick } from './upbit.service';
 import { UpbitClient } from './exchange/upbit-client';
 import { BithumbClient } from './exchange/bithumb-client';
 import { UpbitLeg, BithumbLeg, type ExchangeLeg } from './exchange-leg';
@@ -40,13 +40,6 @@ export function isRoamKakaoEnabled(value: string | undefined = process.env.ROAM_
 const KRW_ROUNDTRIP_FEE_BPS = 10;
 // 지정가 완화 시 보장할 최소 순차익(bps) 기본값 — KRW_ARB_LIMIT_MIN_NET_BPS로 조정
 const DEFAULT_LIMIT_MIN_NET_BPS = 30;
-
-// 업비트 호가 단위로 올림/내림 (부동소수점 오차 방지 epsilon)
-function toUpbitTick(price: number, mode: 'ceil' | 'floor'): number {
-  const multiplier = 1 / upbitTickSize(price);
-  const scaled = price * multiplier;
-  return (mode === 'ceil' ? Math.ceil(scaled - 1e-9) : Math.floor(scaled + 1e-9)) / multiplier;
-}
 
 /**
  * executeArb 가격 보호 입력 — 업비트 다리를 지정가 IOC로 발주해 depth 사이징 수량을
