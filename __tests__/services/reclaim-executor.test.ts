@@ -6,6 +6,7 @@ function mockLeg(over: Partial<Record<keyof ExchangeLeg, any>>): ExchangeLeg {
   return {
     sellIoc: over.sellIoc ?? (async () => null),
     buyIoc: over.buyIoc ?? (async () => null),
+    ...(over.buyLimitIoc ? { buyLimitIoc: over.buyLimitIoc } : {}),
     buyGtc: ni, placeMakerBid: ni, pollOrder: ni, placeMakerAsk: ni, cancelOrder: ni,
   } as ExchangeLeg;
 }
@@ -108,5 +109,48 @@ describe('executeReclaim (sell-first + 예산캡)', () => {
     expect(r.sellFilled).toBe(20);
     expect(r.buyFilled).toBe(0);
     expect(r.note).toContain('403');
+  });
+
+  // #141: 업비트 매수가 best IOC(1호가만 체결)라 부분체결 → 본전가 지정가 IOC로 여러 호가 체결
+  it('buyLimitIoc 지원 leg: 본전가(호가 단위 내림) 지정가 IOC로 팔린 수량 전량 매수 주문', async () => {
+    // LSK #1134: 184원에 989.89개 매도 → 본전가 183.83 → 183원
+    const bithumbLeg = mockLeg({ sellIoc: async () => ({ filledQty: 989.88812618, grossKrw: 182139.415217, feeKrw: 72.85 }) });
+    const buyIoc = jest.fn();
+    const buyLimitIoc = jest.fn(async () => ({ filledQty: 989.88812618, grossKrw: 180000, feeKrw: 90 }));
+    const upbitLeg = mockLeg({ buyIoc, buyLimitIoc });
+    const r = await executeReclaim({ bithumbLeg, upbitLeg, symbol: 'LSK', qty: 989.88812618, bithumbBid: 184, upbitAsk: 181, buyFeeBps: 5 });
+    expect(buyLimitIoc).toHaveBeenCalledWith('LSK', 989.88812618, 183);
+    expect(buyIoc).not.toHaveBeenCalled();
+    expect(r.status).toBe('filled');
+  });
+
+  it('본전가가 현재 매도호가보다 낮으면 호가에 예산 한도 수량만 주문(손실 없음)', async () => {
+    // 매도 평균 1000 → 본전가 999 < 호가 1000 → 지정가 1000, 수량 = 예산 ÷ 1000
+    const bithumbLeg = mockLeg({ sellIoc: async () => ({ filledQty: 10, grossKrw: 10000, feeKrw: 4 }) });
+    const buyLimitIoc = jest.fn(async () => null);
+    const upbitLeg = mockLeg({ buyLimitIoc });
+    await executeReclaim({ bithumbLeg, upbitLeg, symbol: 'XRP', qty: 10, bithumbBid: 1000, upbitAsk: 1000, buyFeeBps: 5 });
+    const [, qty, limit] = buyLimitIoc.mock.calls[0] as unknown as [string, number, number];
+    expect(limit).toBe(1000);
+    expect(qty).toBeLessThan(10);
+    expect(qty * limit * 1.0005).toBeLessThanOrEqual(10000 - 4);
+  });
+
+  it('부분체결 순손익·수수료는 실제 왕복분만 집계, 미매수 현금은 따로 표기', async () => {
+    const bithumbLeg = mockLeg({ sellIoc: async () => ({ filledQty: 10, grossKrw: 10100, feeKrw: 4 }) });
+    const upbitLeg = mockLeg({ buyIoc: async () => ({ filledQty: 8, grossKrw: 8000, feeKrw: 4 }) });
+    const r = await executeReclaim({ bithumbLeg, upbitLeg, symbol: 'XRP', qty: 10, bithumbBid: 1010, upbitAsk: 1000 });
+    expect(r.netKrw).toBeCloseTo(0.8 * (10100 - 4) - 8000 - 4, 6); // 72.8
+    expect(r.feeKrw).toBeCloseTo(0.8 * 4 + 4, 6);
+    expect(r.unmatchedKrw).toBeCloseTo(0.2 * (10100 - 4), 6);
+    expect(r.note).toContain('미매수 현금 2019원');
+  });
+
+  it('매수 0이면 순손익 0 (팔고 남은 현금은 이익이 아님)', async () => {
+    const bithumbLeg = mockLeg({ sellIoc: async () => ({ filledQty: 10, grossKrw: 10100, feeKrw: 4 }) });
+    const upbitLeg = mockLeg({ buyIoc: async () => null });
+    const r = await executeReclaim({ bithumbLeg, upbitLeg, symbol: 'XRP', qty: 10, bithumbBid: 1010, upbitAsk: 1000 });
+    expect(r.netKrw).toBe(0);
+    expect(r.unmatchedKrw).toBeCloseTo(10096, 6);
   });
 });
