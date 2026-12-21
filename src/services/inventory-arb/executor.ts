@@ -129,7 +129,10 @@ export async function executeArb(input: ExecuteArbInput): Promise<ExecutorResult
     // (IOC 메서드는 pollOrder와 달리 예외를 삼키지 않고 던진다)
     let flat: { filledQty: number; grossKrw: number; feeKrw: number } | null;
     try {
-      flat = await buyLeg.sellIoc(symbol, roundedImbalance, buyPrice);
+      // 다리가 정리 전용 주문(여러 호가 체결)을 지원하면 사용 — 업비트 시장가(best IOC)는 1호가만 체결 (#143)
+      flat = buyLeg.flattenSell
+        ? await buyLeg.flattenSell(symbol, roundedImbalance, buyPrice * 0.95)
+        : await buyLeg.sellIoc(symbol, roundedImbalance, buyPrice);
     } catch (err: any) {
       return { kind: 'flatten_failed', imbalanceQty: netImbalance, note: `flatten sell threw: ${err?.message ?? err}` };
     }
@@ -158,7 +161,9 @@ export async function executeArb(input: ExecuteArbInput): Promise<ExecutorResult
     const flattenBuyPriceHint = (input.flattenBuyRefPrice ?? sellPrice) * 1.05;
     let flat: { filledQty: number; grossKrw: number; feeKrw: number } | null;
     try {
-      flat = await sellLeg.buyIoc(symbol, roundedImbalance, flattenBuyPriceHint, undefined);
+      flat = sellLeg.flattenBuy
+        ? await sellLeg.flattenBuy(symbol, roundedImbalance, flattenBuyPriceHint)
+        : await sellLeg.buyIoc(symbol, roundedImbalance, flattenBuyPriceHint, undefined);
     } catch (err: any) {
       return { kind: 'flatten_failed', imbalanceQty: netImbalance, note: `flatten buy threw: ${err?.message ?? err}` };
     }

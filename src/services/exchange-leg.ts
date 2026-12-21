@@ -5,7 +5,7 @@
  * UpbitLeg / BithumbLeg 가 각 거래소의 응답 형식을 공통 구조로 변환.
  */
 
-import type { UpbitService } from './upbit.service';
+import { toUpbitTick, type UpbitService } from './upbit.service';
 import type { BithumbClient } from './exchange/bithumb-client';
 import type { CoinoneClient } from './exchange/coinone-client';
 
@@ -52,6 +52,23 @@ export interface ExchangeLeg {
     symbol: string,
     quantity: number,
     limitPrice: number,
+  ): Promise<{ filledQty: number; grossKrw: number; feeKrw: number } | null>;
+
+  /**
+   * 정리(flatten) 전용 매수 — priceCap 이하 호가를 여러 단계 한 번에 체결 (#143).
+   * 시장가(buyIoc)가 1호가만 체결하는 거래소(업비트 best IOC)만 구현. 미구현이면 executor가 buyIoc 사용.
+   */
+  flattenBuy?(
+    symbol: string,
+    quantity: number,
+    priceCap: number,
+  ): Promise<{ filledQty: number; grossKrw: number; feeKrw: number } | null>;
+
+  /** 정리(flatten) 전용 매도 — priceFloor 이상 호가를 여러 단계 한 번에 체결 (#143) */
+  flattenSell?(
+    symbol: string,
+    quantity: number,
+    priceFloor: number,
   ): Promise<{ filledQty: number; grossKrw: number; feeKrw: number } | null>;
 
   /**
@@ -186,6 +203,24 @@ export class UpbitLeg implements ExchangeLeg {
     return this.limitIoc('ask', symbol, quantity, limitPrice);
   }
 
+  /** 정리 매수 — best IOC는 1호가만 체결해 정리 수량에 미달하므로 상한가 지정가 IOC로 발주 (#143) */
+  async flattenBuy(
+    symbol: string,
+    quantity: number,
+    priceCap: number,
+  ): Promise<{ filledQty: number; grossKrw: number; feeKrw: number } | null> {
+    return this.limitIoc('bid', symbol, quantity, toUpbitTick(priceCap, 'ceil'));
+  }
+
+  /** 정리 매도 — 하한가 지정가 IOC (#143) */
+  async flattenSell(
+    symbol: string,
+    quantity: number,
+    priceFloor: number,
+  ): Promise<{ filledQty: number; grossKrw: number; feeKrw: number } | null> {
+    return this.limitIoc('ask', symbol, quantity, toUpbitTick(priceFloor, 'floor'));
+  }
+
   private async limitIoc(
     side: 'bid' | 'ask',
     symbol: string,
@@ -274,7 +309,38 @@ export class UpbitLeg implements ExchangeLeg {
 
 /** 빗썸 구현체 */
 export class BithumbLeg implements ExchangeLeg {
-  constructor(private readonly client: BithumbClient) {}
+  constructor(
+    private readonly client: BithumbClient,
+    private readonly pollIntervalMs = 500,
+  ) {}
+
+  /**
+   * 시장가 주문의 최종 체결을 조회로 확정한다 (#143).
+   * - 조회 반영이 늦을 수 있어 최대 20회(기본 약 10초) 기다린다. 3초 만에 포기하면 체결된 주문을 미체결로 오판한다.
+   * - 취소 상태여도 체결량이 있으면 그만큼 반환한다.
+   * - 끝까지 확정하지 못하면 추정하지 않고 던진다 — executor가 터미널(수동 확인)로 처리.
+   */
+  private async awaitFill(
+    orderId: string,
+  ): Promise<{ filledQty: number; grossKrw: number; feeKrw: number } | null> {
+    const MAX_POLLS = 20;
+    let lastStatus = 'unknown';
+    for (let i = 0; i < MAX_POLLS; i++) {
+      const order = await this.client.getOrder(orderId);
+      lastStatus = order.status;
+      const done = order.status === 'filled' || order.status === 'cancelled' || order.status === 'failed';
+      if (done && order.filledQty > 0) {
+        return {
+          filledQty: order.filledQty,
+          grossKrw: order.avgFillPrice * order.filledQty,
+          feeKrw: order.totalFeeKrw,
+        };
+      }
+      if (order.status === 'cancelled' || order.status === 'failed') return null;
+      await new Promise((r) => setTimeout(r, this.pollIntervalMs));
+    }
+    throw new Error(`빗썸 주문 체결 상태 미확정 (state=${lastStatus})`);
+  }
 
   async sellIoc(
     symbol: string,
@@ -291,19 +357,7 @@ export class BithumbLeg implements ExchangeLeg {
     if (!placed.orderId) return null;
 
     // 빗썸 시장가 매도는 거의 즉시 체결되나 polling 필요
-    for (let i = 0; i < 6; i++) {
-      const order = await this.client.getOrder(placed.orderId);
-      if (order.status === 'filled' && order.filledQty > 0) {
-        return {
-          filledQty: order.filledQty,
-          grossKrw: order.avgFillPrice * order.filledQty,
-          feeKrw: order.totalFeeKrw,
-        };
-      }
-      if (order.status === 'cancelled' || order.status === 'failed') return null;
-      await new Promise((r) => setTimeout(r, 500));
-    }
-    return null;
+    return this.awaitFill(placed.orderId);
   }
 
   async buyIoc(
@@ -326,19 +380,7 @@ export class BithumbLeg implements ExchangeLeg {
     const placed = await this.client.placeMarketBuyKrw(symbol, krwAmount);
     if (!placed.orderId) return null;
 
-    for (let i = 0; i < 6; i++) {
-      const order = await this.client.getOrder(placed.orderId);
-      if (order.status === 'filled' && order.filledQty > 0) {
-        return {
-          filledQty: order.filledQty,
-          grossKrw: order.avgFillPrice * order.filledQty,
-          feeKrw: order.totalFeeKrw,
-        };
-      }
-      if (order.status === 'cancelled' || order.status === 'failed') return null;
-      await new Promise((r) => setTimeout(r, 500));
-    }
-    return null;
+    return this.awaitFill(placed.orderId);
   }
 
   async buyGtc(symbol: string, quantity: number, price: number): Promise<string | null> {
