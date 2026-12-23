@@ -10,6 +10,7 @@ export interface ReclaimExecInput {
   upbitAsk: number;     // 업비트 매수 기준가(최우선 매도호가)
   buyFeeBps?: number;   // 업비트 매수 수수료(bps). 예산 캡 계산용. 기본 5
   maxLossBps?: number;  // 허용 손실 상한(bps, 거래규모 대비). 0=순손익≥0(기본). >0이면 그만큼 손실 허용해 전량 되돌림(net 음수 가능)
+  retryDelayMs?: number; // 매수 재시도 간격(ms). 기본 700
 }
 
 export interface ReclaimExecResult {
@@ -26,6 +27,8 @@ export interface ReclaimExecResult {
 
 const EPS = 1e-8;
 const BALANCED_REL_TOL = 0.005; // 매도 대비 매수량 상대차 0.5% 이내면 전량 되돌림('체결')으로 간주
+const MAX_BUY_ATTEMPTS = 4; // 업비트 매수 시도 횟수(첫 주문 + 재시도 3회)
+const MIN_ORDER_KRW = 5000; // 업비트 최소 주문금액 — 남은 예산이 이 미만이면 재시도 불가
 
 /**
  * 매도-먼저(sell-first) 순차 집행 — 한쪽만 체결되는 재고 누적을 원천 차단.
@@ -38,6 +41,7 @@ const BALANCED_REL_TOL = 0.005; // 매도 대비 매수량 상대차 0.5% 이내
  *
  * 업비트 매수는 본전가 지정가 IOC — 최유리(best) IOC는 1호가만 체결해 그 줄 물량이 줄면 부분체결이 됐다(#141).
  * 본전가 이내 여러 호가를 체결하고, 본전가가 현재 호가보다 낮으면 호가에 예산 한도 수량만 주문한다.
+ * 매수가 모자라면 남은 수량을 남은 예산의 본전가로 짧게 재시도한다 — 호가가 잠깐 밀려 0체결되는 경우 회수(#145).
  */
 export async function executeReclaim(i: ReclaimExecInput): Promise<ReclaimExecResult> {
   // 1) 빗썸 매도 먼저
@@ -66,9 +70,28 @@ export async function executeReclaim(i: ReclaimExecInput): Promise<ReclaimExecRe
   try {
     if (i.upbitLeg.buyLimitIoc) {
       const spendBeforeFee = spendableKrw / (1 + buyFeeBps / 10000);
-      const limitPrice = Math.max(toUpbitTick(spendBeforeFee / sell.filledQty, 'floor'), i.upbitAsk);
-      const buyQty = Math.min(sell.filledQty, Math.floor((spendBeforeFee / limitPrice) * 1e8) / 1e8);
-      buyRes = await i.upbitLeg.buyLimitIoc(i.symbol, buyQty, limitPrice);
+      let acc = { filledQty: 0, grossKrw: 0, feeKrw: 0 };
+      for (let attempt = 0; attempt < MAX_BUY_ATTEMPTS; attempt++) {
+        const remQty = sell.filledQty - acc.filledQty;
+        const remSpend = spendBeforeFee - acc.grossKrw;
+        if (attempt > 0) {
+          if (remQty / sell.filledQty < BALANCED_REL_TOL || remSpend < MIN_ORDER_KRW) break;
+          await new Promise((r) => setTimeout(r, i.retryDelayMs ?? 700));
+        }
+        // 재시도는 본전가로만 — 감지 호가(upbitAsk)는 이미 낡았다
+        const breakeven = toUpbitTick(remSpend / remQty, 'floor');
+        const limitPrice = attempt === 0 ? Math.max(breakeven, i.upbitAsk) : breakeven;
+        const buyQty = Math.min(remQty, Math.floor((remSpend / limitPrice) * 1e8) / 1e8);
+        const res = await i.upbitLeg.buyLimitIoc(i.symbol, buyQty, limitPrice);
+        if (res) {
+          acc = {
+            filledQty: acc.filledQty + res.filledQty,
+            grossKrw: acc.grossKrw + res.grossKrw,
+            feeKrw: acc.feeKrw + res.feeKrw,
+          };
+          buyRes = acc; // 재시도 중 예외가 나도 앞서 체결된 수량은 남는다
+        }
+      }
     } else {
       buyRes = await i.upbitLeg.buyIoc(i.symbol, sell.filledQty, i.upbitAsk, budget);
     }

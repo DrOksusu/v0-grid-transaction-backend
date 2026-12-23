@@ -146,6 +146,66 @@ describe('executeReclaim (sell-first + 예산캡)', () => {
     expect(r.note).toContain('미매수 현금 2019원');
   });
 
+  // #145: 매수가 모자라면 남은 수량을 본전가로 재시도 (TFUEL #1228 — 호가가 1틱 밀려 0체결)
+  it('첫 매수 0체결 → 본전가로 재시도해 체결되면 filled', async () => {
+    // 7.744에 1242.37885035개 매도(9620.98원, 수수료 3.84) → 본전가 7.73
+    const bithumbLeg = mockLeg({ sellIoc: async () => ({ filledQty: 1242.37885035, grossKrw: 9620.981817, feeKrw: 3.84 }) });
+    const buyLimitIoc = jest.fn()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ filledQty: 1242.37885035, grossKrw: 9603.59, feeKrw: 4.8 });
+    const upbitLeg = mockLeg({ buyLimitIoc });
+    const r = await executeReclaim({ bithumbLeg, upbitLeg, symbol: 'TFUEL', qty: 1242.37885035, bithumbBid: 7.742, upbitAsk: 7.72, buyFeeBps: 5, retryDelayMs: 0 });
+    expect(buyLimitIoc).toHaveBeenCalledTimes(2);
+    expect(buyLimitIoc).toHaveBeenLastCalledWith('TFUEL', 1242.37885035, 7.73);
+    expect(r.status).toBe('filled');
+    expect(r.netKrw).toBeCloseTo(9620.981817 - 9603.59 - 3.84 - 4.8, 6);
+  });
+
+  it('부분 체결 뒤 남은 수량만 남은 예산의 본전가로 재시도, 체결은 합산', async () => {
+    const bithumbLeg = mockLeg({ sellIoc: async () => ({ filledQty: 100, grossKrw: 101000, feeKrw: 40 }) });
+    const buyLimitIoc = jest.fn()
+      .mockResolvedValueOnce({ filledQty: 60, grossKrw: 60000, feeKrw: 30 })
+      .mockResolvedValueOnce({ filledQty: 40, grossKrw: 40200, feeKrw: 20 });
+    const upbitLeg = mockLeg({ buyLimitIoc });
+    const r = await executeReclaim({ bithumbLeg, upbitLeg, symbol: 'XRP', qty: 100, bithumbBid: 1010, upbitAsk: 1000, buyFeeBps: 5, retryDelayMs: 0 });
+    // 남은 예산 (100960 ÷ 1.0005 − 60000) ÷ 40개 = 1022.7… → 1,000원 이상은 1원 단위 → 1022
+    expect(buyLimitIoc).toHaveBeenLastCalledWith('XRP', 40, 1022);
+    expect(r.buyFilled).toBe(100);
+    expect(r.buyGrossKrw).toBe(100200);
+    expect(r.status).toBe('filled');
+    expect(r.netKrw).toBeGreaterThanOrEqual(0);
+  });
+
+  it('재시도해도 계속 0체결이면 정해진 횟수(4회)에서 멈추고 partial', async () => {
+    const bithumbLeg = mockLeg({ sellIoc: async () => ({ filledQty: 1242.37885035, grossKrw: 9620.981817, feeKrw: 3.84 }) });
+    const buyLimitIoc = jest.fn(async () => null);
+    const upbitLeg = mockLeg({ buyLimitIoc });
+    const r = await executeReclaim({ bithumbLeg, upbitLeg, symbol: 'TFUEL', qty: 1242.37885035, bithumbBid: 7.742, upbitAsk: 7.72, buyFeeBps: 5, retryDelayMs: 0 });
+    expect(buyLimitIoc).toHaveBeenCalledTimes(4);
+    expect(r.status).toBe('partial');
+    expect(r.note).toContain('미매수 현금 9617원');
+  });
+
+  it('남은 예산이 최소 주문금액(5000원) 미만이면 재시도하지 않는다', async () => {
+    const bithumbLeg = mockLeg({ sellIoc: async () => ({ filledQty: 100, grossKrw: 101000, feeKrw: 40 }) });
+    const buyLimitIoc = jest.fn(async () => ({ filledQty: 97, grossKrw: 97000, feeKrw: 48 }));
+    const upbitLeg = mockLeg({ buyLimitIoc });
+    await executeReclaim({ bithumbLeg, upbitLeg, symbol: 'XRP', qty: 100, bithumbBid: 1010, upbitAsk: 1000, buyFeeBps: 5, retryDelayMs: 0 });
+    expect(buyLimitIoc).toHaveBeenCalledTimes(1);
+  });
+
+  it('재시도 중 예외가 나도 앞서 체결된 수량은 결과에 남는다', async () => {
+    const bithumbLeg = mockLeg({ sellIoc: async () => ({ filledQty: 100, grossKrw: 101000, feeKrw: 40 }) });
+    const buyLimitIoc = jest.fn()
+      .mockResolvedValueOnce({ filledQty: 60, grossKrw: 60000, feeKrw: 30 })
+      .mockRejectedValueOnce(new Error('Request failed with status code 500'));
+    const upbitLeg = mockLeg({ buyLimitIoc });
+    const r = await executeReclaim({ bithumbLeg, upbitLeg, symbol: 'XRP', qty: 100, bithumbBid: 1010, upbitAsk: 1000, buyFeeBps: 5, retryDelayMs: 0 });
+    expect(r.buyFilled).toBe(60);
+    expect(r.status).toBe('partial');
+    expect(r.note).toContain('500');
+  });
+
   it('매수 0이면 순손익 0 (팔고 남은 현금은 이익이 아님)', async () => {
     const bithumbLeg = mockLeg({ sellIoc: async () => ({ filledQty: 10, grossKrw: 10100, feeKrw: 4 }) });
     const upbitLeg = mockLeg({ buyIoc: async () => null });

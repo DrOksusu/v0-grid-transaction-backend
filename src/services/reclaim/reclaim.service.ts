@@ -132,12 +132,15 @@ class ReclaimService {
       // 로밍·수동 실행이 같은 코인을 주문 중이면 이번 사이클은 건너뜀 (#123 — 같은 빗썸 재고 동시 매도)
       if (!tryLockSymbol(userId, sym)) continue;
       try {
-        const up = upbitDepth.get(sym);
+        const upBatch = upbitDepth.get(sym);
         const bt = await fetchOrderbookDepth('bithumb', sym);
-        if (!up || !bt) continue;
-        if (!shouldReclaim(bt.bid, up.ask, cfg.minNetPct, RECLAIM_FEE_BPS)) continue;
+        if (!upBatch || !bt) continue;
+        if (!shouldReclaim(bt.bid, upBatch.ask, cfg.minNetPct, RECLAIM_FEE_BPS)) continue;
         // 수량은 잠금 후 최신 잔고로 — 60초 캐시는 방금 다른 작업이 바꾼 재고를 모른다
         const fresh = await inventoryArbService.getKrwHoldings(userId, { fresh: true });
+        // 묶음 조회 호가는 앞 종목 처리·잔고 조회 동안 낡는다 → 발주 직전 재조회 값으로 판단·주문 (#145)
+        const up = await fetchOrderbookDepth('upbit', sym);
+        if (!up || !shouldReclaim(bt.bid, up.ask, cfg.minNetPct, RECLAIM_FEE_BPS)) continue;
         const qty = computeReclaimQty({
           bithumbBidQty: bt.bidQty, upbitAskQty: up.askQty,
           bithumbHolding: fresh.bithumb[sym] ?? 0, upbitKrw: fresh.upbit['KRW'] ?? 0,
