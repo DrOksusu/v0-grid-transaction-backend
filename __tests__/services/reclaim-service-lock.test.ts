@@ -2,6 +2,8 @@
 const mockGetKrwHoldings = jest.fn();
 const mockExecuteReclaim = jest.fn();
 const mockTradeCreate = jest.fn(async (..._a: any[]) => ({}));
+// 빗썸에서 가동 중인 그리드 봇 (#149) — 기본은 없음
+const mockBotFindMany = jest.fn(async (..._a: any[]): Promise<any[]> => []);
 
 jest.mock('../../src/config/env', () => ({ config: { adminEmail: 'admin@test' } }));
 jest.mock('../../src/config/database', () => ({
@@ -19,6 +21,7 @@ jest.mock('../../src/config/database', () => ({
     arbReclaimTrade: { findMany: jest.fn(async () => []), create: (...a: any[]) => mockTradeCreate(...a) },
     inventoryArbBot: { findMany: jest.fn(async () => []) },
     inventoryArbTrade: { findMany: jest.fn(async () => []) },
+    bot: { findMany: (...a: any[]) => mockBotFindMany(...a) },
   },
 }));
 jest.mock('../../src/utils/encryption', () => ({ decrypt: (v: string) => v }));
@@ -51,6 +54,7 @@ describe('reclaimService.scanOnce 코인 잠금', () => {
     mockGetKrwHoldings.mockImplementation(async (_u: number, opts?: { fresh?: boolean }) => (opts?.fresh ? freshHoldings : stale));
     mockExecuteReclaim.mockResolvedValue(filled);
     mockUpbitFresh.mockReturnValue({ ask: 10, askQty: 100000 });
+    mockBotFindMany.mockResolvedValue([]);
     freshHoldings = { upbit: { KRW: 1_000_000 }, bithumb: { T: 1000, WAXP: 1000 } };
   });
   afterEach(() => { unlockSymbol(2, 'T'); unlockSymbol(2, 'WAXP'); });
@@ -89,6 +93,23 @@ describe('reclaimService.scanOnce 코인 잠금', () => {
 
   it('재조회가 실패(null)하면 주문하지 않는다', async () => {
     mockUpbitFresh.mockReturnValue(null);
+    await reclaimService.scanOnce();
+    expect(mockExecuteReclaim).not.toHaveBeenCalled();
+  });
+
+  // #149: 빗썸 그리드 봇이 방금 산 코인을 되돌림이 팔지 않도록 1회 주문분은 남긴다
+  it('빗썸 그리드 봇 1회 주문분을 뺀 재고로 수량을 계산한다', async () => {
+    // 재고 1000개, 그리드 1회분 4,080원 ÷ 빗썸 매수호가 10.2 = 400개 → 600개만 되돌림
+    mockBotFindMany.mockImplementation(async (q: any) => (q.where.ticker === 'KRW-T' ? [{ orderAmount: 4080 }] : []));
+    await reclaimService.scanOnce();
+    const bysymbol = Object.fromEntries(mockExecuteReclaim.mock.calls.map((c) => [c[0].symbol, c[0].qty]));
+    expect(bysymbol.T).toBeCloseTo(600, 6);
+    expect(bysymbol.WAXP).toBe(1000); // 그리드 봇 없는 코인은 그대로
+    expect(mockBotFindMany.mock.calls[0][0].where).toMatchObject({ userId: 2, exchange: 'bithumb', status: 'running' });
+  });
+
+  it('그리드 1회분을 빼고 남은 재고가 최소 주문 미만이면 주문하지 않는다', async () => {
+    mockBotFindMany.mockResolvedValue([{ orderAmount: 10000 }]); // 10,000원 ÷ 10.2 ≈ 980개 → 20개(200원) 남음
     await reclaimService.scanOnce();
     expect(mockExecuteReclaim).not.toHaveBeenCalled();
   });
