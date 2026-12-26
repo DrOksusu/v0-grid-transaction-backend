@@ -7,6 +7,7 @@ import { UpbitLeg, BithumbLeg, type ExchangeLeg } from '../exchange-leg';
 import { fetchOrderbookDepth, fetchUpbitDepthBatch } from '../inventory-arb/orderbook-depth';
 import { inventoryArbService } from '../inventory-arb.service';
 import { tryLockSymbol, unlockSymbol } from '../inventory-arb/symbol-lock';
+import { fetchGridReserveKrw, tradeableAfterGridReserve } from '../inventory-arb/grid-reserve';
 import { CredentialBoundCache } from '../inventory-arb/credential-cache';
 import { selectReclaimTargets } from './target-selector';
 import { shouldReclaim, RECLAIM_FEE_BPS } from './net';
@@ -141,9 +142,11 @@ class ReclaimService {
         // 묶음 조회 호가는 앞 종목 처리·잔고 조회 동안 낡는다 → 발주 직전 재조회 값으로 판단·주문 (#145)
         const up = await fetchOrderbookDepth('upbit', sym);
         if (!up || !shouldReclaim(bt.bid, up.ask, cfg.minNetPct, RECLAIM_FEE_BPS)) continue;
+        // 빗썸 그리드 봇이 방금 산 코인을 팔지 않도록 그리드 1회 주문분은 남긴다 (#149)
+        const gridReserveKrw = await fetchGridReserveKrw(userId, 'bithumb', sym);
         const qty = computeReclaimQty({
           bithumbBidQty: bt.bidQty, upbitAskQty: up.askQty,
-          bithumbHolding: fresh.bithumb[sym] ?? 0, upbitKrw: fresh.upbit['KRW'] ?? 0,
+          bithumbHolding: tradeableAfterGridReserve(fresh.bithumb[sym] ?? 0, gridReserveKrw, bt.bid), upbitKrw: fresh.upbit['KRW'] ?? 0,
           upbitAsk: up.ask, maxOrderKrw: cfg.maxOrderKrw, feeBps: UPBIT_BUY_FEE_BPS,
         });
         if (qty * up.ask < MIN_ORDER_KRW) continue;

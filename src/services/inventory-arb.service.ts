@@ -14,6 +14,7 @@ import { evaluateFeasibility } from './inventory-arb/feasibility-gate';
 import { stableTradeableAmount, peekStableAmount } from './inventory-arb/inventory-stability';
 import { executeArb } from './inventory-arb/executor';
 import { tryLockSymbol, unlockSymbol } from './inventory-arb/symbol-lock';
+import { fetchGridReserveKrw, tradeableAfterGridReserve } from './inventory-arb/grid-reserve';
 import { CredentialBoundCache } from './inventory-arb/credential-cache';
 import { buildCandidate, rankCandidates, fetchCommonListings, EXCLUDED_STABLES } from './inventory-arb/candidate-scanner';
 import { summarizeCoinWallet } from './inventory-arb/wallet-info';
@@ -313,7 +314,10 @@ class InventoryArbService {
         return { executed: false, reason: `현재 스프레드가 임계(${minSpreadBps}bp) 미만 — 기회 사라짐` };
       }
 
-      const { sellCoinBalance, buyKrwBalance } = await this.fetchBalances({ symbol }, opp, upbit.service, bithumbClient);
+      const { sellCoinBalance: rawSellCoin, buyKrwBalance } = await this.fetchBalances({ symbol }, opp, upbit.service, bithumbClient);
+      // 같은 거래소 그리드 봇이 방금 산 코인을 팔지 않도록 그리드 1회 주문분은 남긴다 (#149)
+      const gridReserveKrw = await fetchGridReserveKrw(userId, opp.sellExchange, symbol);
+      const sellCoinBalance = tradeableAfterGridReserve(rawSellCoin, gridReserveKrw, opp.sellPrice);
       const feas = evaluateFeasibility({
         opp, minSpreadBps, anomalyMaxBps: MANUAL_ANOMALY_MAX_BPS, maxOrderKrw: cappedMaxKrw,
         dailyMaxKrw: null, dailyMaxCount: null, todayNotionalKrw: 0, todayCount: 0,
