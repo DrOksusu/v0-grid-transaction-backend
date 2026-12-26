@@ -193,6 +193,83 @@ describe('executeArb', () => {
     expect(r.kind).toBe('flatten_failed');
   });
 
+  // 잔고 부족 거절은 주문이 만들어지지 않은 것이 확실 → 0체결로 보고 반대편 체결분을 정리한다
+  it('HYPE 사례: 매도가 잔고 부족으로 거절 + 매수 체결 → 매수분을 buyExchange에서 정리 (긴급정지 아님)', async () => {
+    const flattenCalls: any[] = [];
+    const sellLeg = mockLeg({
+      sellIoc: async () => {
+        throw new Error('주문 가능한 금액(HYPE)이 부족합니다.');
+      },
+    });
+    const buyLeg = mockLeg({
+      buyIoc: async () => ({ filledQty: 0.11827455, grossKrw: 10899, feeKrw: 4.35 }),
+      sellIoc: async (sym: string, q: number) => {
+        flattenCalls.push({ sym, q });
+        return { filledQty: 0.11827455, grossKrw: 10880, feeKrw: 4.35 };
+      },
+    });
+    const r = await executeArb({ buyLeg, sellLeg, symbol: 'HYPE', qty: 0.11826513, buyPrice: 92150, sellPrice: 92900, fallbackMode: 'market_flatten' });
+    expect(r.kind).toBe('partial_flattened');
+    if (r.kind === 'partial_flattened') {
+      expect(r.flattenSide).toBe('sell');
+      expect(r.netKrw).toBeCloseTo(10880 - 10899 - 8.7, 6);
+      expect(r.note).toContain('sellErr=주문 가능한 금액(HYPE)이 부족합니다.');
+    }
+    expect(flattenCalls).toEqual([{ sym: 'HYPE', q: 0.11827455 }]);
+  });
+
+  it('매수가 잔고 부족으로 거절(빗썸 형식) + 매도 체결 → 매도분을 sellExchange에서 되사서 정리', async () => {
+    const flattenCalls: any[] = [];
+    const sellLeg = mockLeg({
+      sellIoc: async () => ({ filledQty: 10, grossKrw: 10100, feeKrw: 4 }),
+      buyIoc: async (sym: string, q: number) => {
+        flattenCalls.push({ sym, q });
+        return { filledQty: 10, grossKrw: 10120, feeKrw: 5 };
+      },
+    });
+    const buyLeg = mockLeg({
+      buyIoc: async () => {
+        throw new Error('Bithumb POST /v1/orders 실패 (400 insufficient_funds_bid): 주문가능한 금액(KRW)이 부족합니다.');
+      },
+    });
+    const r = await executeArb({ buyLeg, sellLeg, symbol: 'XRP', qty: QTY, buyPrice: PRICE, sellPrice: 1010, fallbackMode: 'market_flatten' });
+    expect(r.kind).toBe('partial_flattened');
+    if (r.kind === 'partial_flattened') {
+      expect(r.flattenSide).toBe('buy');
+      expect(r.note).toContain('buyErr=');
+    }
+    expect(flattenCalls).toEqual([{ sym: 'XRP', q: 10 }]);
+  });
+
+  it('거래소 응답 본문의 오류 이름(insufficient_funds_ask)으로도 잔고 부족 거절을 알아본다', async () => {
+    const sellLeg = mockLeg({
+      sellIoc: async () => {
+        throw { message: 'Request failed with status code 400', response: { data: { error: { name: 'insufficient_funds_ask', message: 'rejected' } } } };
+      },
+    });
+    const buyLeg = mockLeg({
+      buyIoc: async () => ({ filledQty: 10, grossKrw: 10000, feeKrw: 5 }),
+      sellIoc: async () => ({ filledQty: 10, grossKrw: 9990, feeKrw: 5 }),
+    });
+    const r = await executeArb({ buyLeg, sellLeg, symbol: 'XRP', qty: QTY, buyPrice: PRICE, sellPrice: 1010, fallbackMode: 'market_flatten' });
+    expect(r.kind).toBe('partial_flattened');
+  });
+
+  it('잔고 부족 거절 뒤 정리 주문까지 실패하면 → flatten_failed, 비고에 원본 거절 사유 보존', async () => {
+    const sellLeg = mockLeg({
+      sellIoc: async () => {
+        throw new Error('주문 가능한 금액(HYPE)이 부족합니다.');
+      },
+    });
+    const buyLeg = mockLeg({
+      buyIoc: async () => ({ filledQty: 10, grossKrw: 10000, feeKrw: 5 }),
+      sellIoc: async () => null, // 정리 실패
+    });
+    const r = await executeArb({ buyLeg, sellLeg, symbol: 'XRP', qty: QTY, buyPrice: PRICE, sellPrice: 1010, fallbackMode: 'market_flatten' });
+    expect(r.kind).toBe('flatten_failed');
+    if (r.kind === 'flatten_failed') expect(r.note).toContain('sellErr=주문 가능한 금액(HYPE)이 부족합니다.');
+  });
+
   it('imbalance가 dust(< 5000 KRW)면 flatten 없이 filled (성공건 비고 공란)', async () => {
     const sellLeg = mockLeg({ sellIoc: async () => ({ filledQty: 9, grossKrw: 9090, feeKrw: 4 }) });
     const buyLeg = mockLeg({ buyIoc: async () => ({ filledQty: 10, grossKrw: 10000, feeKrw: 5 }) });

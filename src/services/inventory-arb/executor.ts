@@ -44,6 +44,16 @@ function legErrMsg(reason: any): string {
   return String(raw).slice(0, 300);
 }
 
+/**
+ * 거래소가 잔고 부족으로 주문을 받지 않은 예외인지 — 주문이 만들어지지 않았으므로 체결 0이 확실하다.
+ * (업비트 "주문 가능한 금액(X)이 부족합니다" / 빗썸 "주문가능한 금액(X)이 부족합니다", 오류 이름 insufficient_funds_bid·ask)
+ */
+function isInsufficientFundsReject(reason: any): boolean {
+  const name = String(reason?.response?.data?.error?.name ?? '');
+  const msg = legErrMsg(reason);
+  return /insufficient_funds/.test(`${name} ${msg}`) || /주문\s?가능한 금액\(.+?\)이 부족/.test(msg);
+}
+
 export async function executeArb(input: ExecuteArbInput): Promise<ExecutorResult> {
   const { buyLeg, sellLeg, symbol, qty, buyPrice, sellPrice, fallbackMode } = input;
   const minOrder = input.minOrderQuote ?? MIN_ORDER_KRW; // quote 통화 dust 임계 (KRW 기본 5000)
@@ -76,7 +86,11 @@ export async function executeArb(input: ExecuteArbInput): Promise<ExecutorResult
   // 2. 한쪽 leg가 throw(rejected)인데 반대편이 체결됨 = 체결 상태 불명 + 방향노출 가능성.
   //    rejected를 0으로 가정하고 flatten하면 이미 체결됐을 수 있어 이중 노출 위험 → 터미널 승격(사람 확인).
   //    (REST staleness 잔여 리스크 — 사후 리컨실은 오케스트레이터/후속 과제)
-  if ((sellRejected && buyQty > 0) || (buyRejected && sellQty > 0)) {
+  //    단, 잔고 부족 거절은 주문이 만들어지지 않은 것이 확실 → 0체결로 보고 아래 정리(flatten)로 진행 (#147)
+  const sellUnknown = sellSettled.status === 'rejected' && !isInsufficientFundsReject(sellSettled.reason);
+  const buyUnknown = buySettled.status === 'rejected' && !isInsufficientFundsReject(buySettled.reason);
+  const legErrNote = sellErr || buyErr ? ` | sellErr=${sellErr ?? '-'} | buyErr=${buyErr ?? '-'}` : '';
+  if ((sellUnknown && buyQty > 0) || (buyUnknown && sellQty > 0)) {
     return {
       kind: 'flatten_failed',
       imbalanceQty: buyQty - sellQty,
@@ -117,7 +131,7 @@ export async function executeArb(input: ExecuteArbInput): Promise<ExecutorResult
 
   // 6. hold 모드 → 재고로 보류
   if (fallbackMode === 'hold') {
-    return { kind: 'partial_hold', imbalanceQty: netImbalance, note: `hold imbalance=${netImbalance}` };
+    return { kind: 'partial_hold', imbalanceQty: netImbalance, note: `hold imbalance=${netImbalance}${legErrNote}` };
   }
 
   // 7. market_flatten — 상쇄 대상 물량/현금은 방금 체결로 확보됨(사전 잔고 가드 불필요; imbalance ≤ 방금 체결량).
@@ -134,10 +148,10 @@ export async function executeArb(input: ExecuteArbInput): Promise<ExecutorResult
         ? await buyLeg.flattenSell(symbol, roundedImbalance, buyPrice * 0.95)
         : await buyLeg.sellIoc(symbol, roundedImbalance, buyPrice);
     } catch (err: any) {
-      return { kind: 'flatten_failed', imbalanceQty: netImbalance, note: `flatten sell threw: ${err?.message ?? err}` };
+      return { kind: 'flatten_failed', imbalanceQty: netImbalance, note: `flatten sell threw: ${err?.message ?? err}${legErrNote}` };
     }
     if (!flat || flat.filledQty < roundedImbalance * (1 - FLATTEN_UNDERFILL_TOL)) {
-      return { kind: 'flatten_failed', imbalanceQty: netImbalance, note: `flatten sell failed (filled=${flat?.filledQty ?? 0}/${roundedImbalance})` };
+      return { kind: 'flatten_failed', imbalanceQty: netImbalance, note: `flatten sell failed (filled=${flat?.filledQty ?? 0}/${roundedImbalance})${legErrNote}` };
     }
     const feeKrw = legFeeKrw + (flat.feeKrw ?? 0);
     const netKrw = sellGrossKrw + flat.grossKrw - buyGrossKrw - feeKrw;
@@ -151,7 +165,7 @@ export async function executeArb(input: ExecuteArbInput): Promise<ExecutorResult
       sellGrossKrw,
       feeKrw,
       netKrw: +netKrw.toFixed(6),
-      note: `flattened net long ${roundedImbalance} via sell on buyExchange`,
+      note: `flattened net long ${roundedImbalance} via sell on buyExchange${legErrNote}`,
     };
   } else {
     // net short: 매도 거래소에서 과다 매도 → 매도 거래소에서 시장가 매수로 복원
@@ -165,10 +179,10 @@ export async function executeArb(input: ExecuteArbInput): Promise<ExecutorResult
         ? await sellLeg.flattenBuy(symbol, roundedImbalance, flattenBuyPriceHint)
         : await sellLeg.buyIoc(symbol, roundedImbalance, flattenBuyPriceHint, undefined);
     } catch (err: any) {
-      return { kind: 'flatten_failed', imbalanceQty: netImbalance, note: `flatten buy threw: ${err?.message ?? err}` };
+      return { kind: 'flatten_failed', imbalanceQty: netImbalance, note: `flatten buy threw: ${err?.message ?? err}${legErrNote}` };
     }
     if (!flat || flat.filledQty < roundedImbalance * (1 - FLATTEN_UNDERFILL_TOL)) {
-      return { kind: 'flatten_failed', imbalanceQty: netImbalance, note: `flatten buy failed (filled=${flat?.filledQty ?? 0}/${roundedImbalance})` };
+      return { kind: 'flatten_failed', imbalanceQty: netImbalance, note: `flatten buy failed (filled=${flat?.filledQty ?? 0}/${roundedImbalance})${legErrNote}` };
     }
     const feeKrw = legFeeKrw + (flat.feeKrw ?? 0);
     // 되산 것은 비용 → sell 수익에서 차감
@@ -183,7 +197,7 @@ export async function executeArb(input: ExecuteArbInput): Promise<ExecutorResult
       sellGrossKrw,
       feeKrw,
       netKrw: +netKrw.toFixed(6),
-      note: `flattened net short ${roundedImbalance} via buy on sellExchange`,
+      note: `flattened net short ${roundedImbalance} via buy on sellExchange${legErrNote}`,
     };
   }
 }
