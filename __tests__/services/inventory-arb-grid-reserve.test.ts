@@ -31,9 +31,14 @@ describe('tradeableAfterGridReserve', () => {
 describe('fetchGridReserveKrw', () => {
   beforeEach(() => jest.clearAllMocks());
 
+  // 하한 80,000 ~ 상한 100,000, 간격 1%
+  const bot = (orderAmount: number, lowerPrice = 80000, upperPrice = 100000, priceChangePercent = 1) => ({
+    orderAmount, lowerPrice, upperPrice, priceChangePercent,
+  });
+
   it('같은 거래소·코인의 가동 중인 그리드 봇 1회 주문 금액을 합산한다', async () => {
-    mockBotFindMany.mockResolvedValue([{ orderAmount: 10000 }, { orderAmount: 5500 }]);
-    await expect(fetchGridReserveKrw(2, 'upbit', 'HYPE')).resolves.toBe(15500);
+    mockBotFindMany.mockResolvedValue([bot(10000), bot(5500)]);
+    await expect(fetchGridReserveKrw(2, 'upbit', 'HYPE', 92900)).resolves.toBe(15500);
     expect(mockBotFindMany.mock.calls[0][0].where).toEqual({
       userId: 2, exchange: 'upbit', ticker: 'KRW-HYPE', status: 'running', deletedAt: null,
     });
@@ -41,6 +46,28 @@ describe('fetchGridReserveKrw', () => {
 
   it('그리드 봇이 없으면 0', async () => {
     mockBotFindMany.mockResolvedValue([]);
-    await expect(fetchGridReserveKrw(2, 'bithumb', 'XRP')).resolves.toBe(0);
+    await expect(fetchGridReserveKrw(2, 'bithumb', 'XRP', 3000)).resolves.toBe(0);
+  });
+
+  // #151: 현재가가 그리드 범위 밖이면 매수 체결이 없으므로 예약하지 않는다
+  it('현재가가 상한가보다 한 칸 넘게 높으면 예약 0', async () => {
+    mockBotFindMany.mockResolvedValue([bot(3000000)]);
+    await expect(fetchGridReserveKrw(2, 'upbit', 'HYPE', 101500)).resolves.toBe(0);
+  });
+
+  it('현재가가 하한가보다 한 칸 넘게 낮으면 예약 0', async () => {
+    mockBotFindMany.mockResolvedValue([bot(3000000)]);
+    await expect(fetchGridReserveKrw(2, 'upbit', 'HYPE', 79000)).resolves.toBe(0);
+  });
+
+  it('범위 밖이어도 그리드 한 칸 여유 안이면 예약을 유지한다', async () => {
+    mockBotFindMany.mockResolvedValue([bot(10000)]);
+    await expect(fetchGridReserveKrw(2, 'upbit', 'HYPE', 100900)).resolves.toBe(10000); // 상한 +0.9%
+    await expect(fetchGridReserveKrw(2, 'upbit', 'HYPE', 79300)).resolves.toBe(10000); // 하한 -0.875%
+  });
+
+  it('봇이 여럿이면 현재가가 범위 안인 봇만 합산한다', async () => {
+    mockBotFindMany.mockResolvedValue([bot(10000), bot(3000000, 30000, 50000)]);
+    await expect(fetchGridReserveKrw(2, 'upbit', 'HYPE', 92900)).resolves.toBe(10000);
   });
 });

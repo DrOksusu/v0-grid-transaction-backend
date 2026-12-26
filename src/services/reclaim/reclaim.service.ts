@@ -143,7 +143,7 @@ class ReclaimService {
         const up = await fetchOrderbookDepth('upbit', sym);
         if (!up || !shouldReclaim(bt.bid, up.ask, cfg.minNetPct, RECLAIM_FEE_BPS)) continue;
         // 빗썸 그리드 봇이 방금 산 코인을 팔지 않도록 그리드 1회 주문분은 남긴다 (#149)
-        const gridReserveKrw = await fetchGridReserveKrw(userId, 'bithumb', sym);
+        const gridReserveKrw = await fetchGridReserveKrw(userId, 'bithumb', sym, bt.bid);
         const qty = computeReclaimQty({
           bithumbBidQty: bt.bidQty, upbitAskQty: up.askQty,
           bithumbHolding: tradeableAfterGridReserve(fresh.bithumb[sym] ?? 0, gridReserveKrw, bt.bid), upbitKrw: fresh.upbit['KRW'] ?? 0,
