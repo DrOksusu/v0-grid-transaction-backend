@@ -316,7 +316,7 @@ class InventoryArbService {
 
       const { sellCoinBalance: rawSellCoin, buyKrwBalance } = await this.fetchBalances({ symbol }, opp, upbit.service, bithumbClient);
       // 같은 거래소 그리드 봇이 방금 산 코인을 팔지 않도록 그리드 1회 주문분은 남긴다 (#149)
-      const gridReserveKrw = await fetchGridReserveKrw(userId, opp.sellExchange, symbol);
+      const gridReserveKrw = await fetchGridReserveKrw(userId, opp.sellExchange, symbol, opp.sellPrice);
       const sellCoinBalance = tradeableAfterGridReserve(rawSellCoin, gridReserveKrw, opp.sellPrice);
       const feas = evaluateFeasibility({
         opp, minSpreadBps, anomalyMaxBps: MANUAL_ANOMALY_MAX_BPS, maxOrderKrw: cappedMaxKrw,

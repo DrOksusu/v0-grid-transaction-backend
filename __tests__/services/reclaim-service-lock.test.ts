@@ -84,6 +84,16 @@ describe('reclaimService.scanOnce 코인 잠금', () => {
     expect(mockExecuteReclaim).not.toHaveBeenCalled();
   });
 
+  // #151: 현재가가 그리드 범위 밖이면 그 봇은 매수 체결이 없으므로 재고를 남기지 않는다
+  it('빗썸 현재가가 그리드 범위 밖인 봇은 재고를 남기지 않는다', async () => {
+    mockBotFindMany.mockImplementation(async (q: any) =>
+      q.where.ticker === 'KRW-T' ? [{ orderAmount: 4080, lowerPrice: 20, upperPrice: 40, priceChangePercent: 1 }] : [],
+    );
+    await reclaimService.scanOnce();
+    const bysymbol = Object.fromEntries(mockExecuteReclaim.mock.calls.map((c) => [c[0].symbol, c[0].qty]));
+    expect(bysymbol.T).toBe(1000);
+  });
+
   it('주문가·수량은 재조회한 업비트 호가로 계산한다', async () => {
     mockUpbitFresh.mockReturnValue({ ask: 10.05, askQty: 600 });
     await reclaimService.scanOnce();
@@ -100,7 +110,7 @@ describe('reclaimService.scanOnce 코인 잠금', () => {
   // #149: 빗썸 그리드 봇이 방금 산 코인을 되돌림이 팔지 않도록 1회 주문분은 남긴다
   it('빗썸 그리드 봇 1회 주문분을 뺀 재고로 수량을 계산한다', async () => {
     // 재고 1000개, 그리드 1회분 4,080원 ÷ 빗썸 매수호가 10.2 = 400개 → 600개만 되돌림
-    mockBotFindMany.mockImplementation(async (q: any) => (q.where.ticker === 'KRW-T' ? [{ orderAmount: 4080 }] : []));
+    mockBotFindMany.mockImplementation(async (q: any) => (q.where.ticker === 'KRW-T' ? [{ orderAmount: 4080, lowerPrice: 5, upperPrice: 20, priceChangePercent: 1 }] : []));
     await reclaimService.scanOnce();
     const bysymbol = Object.fromEntries(mockExecuteReclaim.mock.calls.map((c) => [c[0].symbol, c[0].qty]));
     expect(bysymbol.T).toBeCloseTo(600, 6);
@@ -109,7 +119,7 @@ describe('reclaimService.scanOnce 코인 잠금', () => {
   });
 
   it('그리드 1회분을 빼고 남은 재고가 최소 주문 미만이면 주문하지 않는다', async () => {
-    mockBotFindMany.mockResolvedValue([{ orderAmount: 10000 }]); // 10,000원 ÷ 10.2 ≈ 980개 → 20개(200원) 남음
+    mockBotFindMany.mockResolvedValue([{ orderAmount: 10000, lowerPrice: 0.01, upperPrice: 100000, priceChangePercent: 1 }]); // 10,000원 ÷ 10.2 ≈ 980개 → 20개(200원) 남음
     await reclaimService.scanOnce();
     expect(mockExecuteReclaim).not.toHaveBeenCalled();
   });
