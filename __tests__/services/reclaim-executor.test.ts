@@ -1,4 +1,4 @@
-import { executeReclaim } from '../../src/services/reclaim/executor';
+import { executeReclaim, summarizeReclaim } from '../../src/services/reclaim/executor';
 import type { ExchangeLeg } from '../../src/services/exchange-leg';
 
 function mockLeg(over: Partial<Record<keyof ExchangeLeg, any>>): ExchangeLeg {
@@ -7,6 +7,7 @@ function mockLeg(over: Partial<Record<keyof ExchangeLeg, any>>): ExchangeLeg {
     sellIoc: over.sellIoc ?? (async () => null),
     buyIoc: over.buyIoc ?? (async () => null),
     ...(over.buyLimitIoc ? { buyLimitIoc: over.buyLimitIoc } : {}),
+    ...(over.buyLimitResting ? { buyLimitResting: over.buyLimitResting } : {}),
     buyGtc: ni, placeMakerBid: ni, pollOrder: ni, placeMakerAsk: ni, cancelOrder: ni,
   } as ExchangeLeg;
 }
@@ -212,5 +213,78 @@ describe('executeReclaim (sell-first + 예산캡)', () => {
     const r = await executeReclaim({ bithumbLeg, upbitLeg, symbol: 'XRP', qty: 10, bithumbBid: 1010, upbitAsk: 1000 });
     expect(r.netKrw).toBe(0);
     expect(r.unmatchedKrw).toBeCloseTo(10096, 6);
+  });
+
+  // #154: IOC로 못 산 수량은 본전가 지정가로 걸어 두고 기다린다
+  describe('업비트 대기 주문', () => {
+    // VVV 사례: 4개를 50,750원에 매도(수수료 0.04%) → 본전가 50,700원(50원 단위 내림)
+    const vvvSell = async () => ({ filledQty: 4, grossKrw: 203000, feeKrw: 81 });
+    const run = (upbitLeg: ExchangeLeg) =>
+      executeReclaim({ bithumbLeg: mockLeg({ sellIoc: vvvSell }), upbitLeg, symbol: 'VVV', qty: 4, bithumbBid: 50750, upbitAsk: 50650, buyFeeBps: 5, retryDelayMs: 0 });
+
+    it('IOC가 전부 0체결이면 남은 수량을 본전가 지정가로 건다', async () => {
+      const buyLimitResting = jest.fn(async (..._a: any[]) => 'uuid-1');
+      const r = await run(mockLeg({ buyLimitIoc: jest.fn(async () => null), buyLimitResting }));
+      expect(buyLimitResting).toHaveBeenCalledTimes(1);
+      expect(buyLimitResting).toHaveBeenCalledWith('VVV', 4, 50700);
+      expect(r.status).toBe('partial');
+      expect(r.pendingBuy).toEqual({ orderId: 'uuid-1', price: 50700, qty: 4 });
+      expect(r.note).toContain('업비트 대기 주문 50700원');
+      expect(r.sellFeeKrw).toBe(81);
+    });
+
+    it('일부만 체결되면 남은 수량만 남은 예산의 본전가로 건다', async () => {
+      const buyLimitIoc = jest.fn()
+        .mockResolvedValueOnce({ filledQty: 3, grossKrw: 152100, feeKrw: 76 })
+        .mockResolvedValue(null);
+      const buyLimitResting = jest.fn(async (..._a: any[]) => 'uuid-2');
+      const r = await run(mockLeg({ buyLimitIoc, buyLimitResting }));
+      // 남은 예산 202,817 − 152,100 = 50,717원 ÷ 1개 → 50,700원(50원 단위 내림)
+      expect(buyLimitResting).toHaveBeenCalledWith('VVV', 1, 50700);
+      expect(r.buyFilled).toBe(3);
+      expect(r.buyFeeKrw).toBe(76);
+      expect(r.pendingBuy).toEqual({ orderId: 'uuid-2', price: 50700, qty: 1 });
+    });
+
+    it('전량 체결되면 대기 주문을 걸지 않는다', async () => {
+      const buyLimitResting = jest.fn(async (..._a: any[]) => 'x');
+      const r = await run(mockLeg({ buyLimitIoc: async () => ({ filledQty: 4, grossKrw: 202800, feeKrw: 101 }), buyLimitResting }));
+      expect(r.status).toBe('filled');
+      expect(buyLimitResting).not.toHaveBeenCalled();
+      expect(r.pendingBuy).toBeUndefined();
+    });
+
+    it('남은 금액이 최소 주문(5,000원) 미만이면 걸지 않고 현금으로 둔다', async () => {
+      const buyLimitResting = jest.fn(async (..._a: any[]) => 'x');
+      const r = await run(mockLeg({ buyLimitIoc: async () => ({ filledQty: 3.92, grossKrw: 198744, feeKrw: 99 }), buyLimitResting }));
+      expect(buyLimitResting).not.toHaveBeenCalled();
+      expect(r.status).toBe('partial');
+      expect(r.note).toContain('미매수 현금');
+    });
+
+    it('IOC 매수가 예외로 끝나면(체결 상태 불명) 대기 주문을 걸지 않는다', async () => {
+      const buyLimitResting = jest.fn(async (..._a: any[]) => 'x');
+      const r = await run(mockLeg({ buyLimitIoc: async () => { throw new Error('403 점검'); }, buyLimitResting }));
+      expect(buyLimitResting).not.toHaveBeenCalled();
+      expect(r.pendingBuy).toBeUndefined();
+    });
+
+    it('대기 주문이 거절돼도 throw하지 않고 현금 보유 partial로 끝난다', async () => {
+      const buyLimitResting = jest.fn(async (..._a: any[]) => { throw new Error('주문 가능한 금액(KRW)이 부족합니다.'); });
+      const r = await run(mockLeg({ buyLimitIoc: async () => null, buyLimitResting }));
+      expect(r.status).toBe('partial');
+      expect(r.pendingBuy).toBeUndefined();
+      expect(r.note).toContain('미매수 현금');
+      expect(r.note).toContain('대기 주문 실패');
+    });
+  });
+});
+
+describe('summarizeReclaim', () => {
+  it('전량 왕복이면 filled, 순손익 = 매도 − 매수 − 양쪽 수수료', () => {
+    const s = summarizeReclaim({ filledQty: 4, grossKrw: 203000, feeKrw: 81 }, { filledQty: 4, grossKrw: 202800, feeKrw: 101.4 });
+    expect(s.status).toBe('filled');
+    expect(s.netKrw).toBeCloseTo(17.6, 6);
+    expect(s.unmatchedKrw).toBe(0);
   });
 });
