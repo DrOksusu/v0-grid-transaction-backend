@@ -891,8 +891,17 @@ model ArbReclaimTrade {
   status           String   // filled | partial | failed
   note             String?  @db.Text
   createdAt        DateTime @default(now())
+  // 업비트 대기 주문 (#154) — 못 산 수량을 본전가 지정가로 걸어 둔 주문. 닫히면 pendingBuyUuid는 null
+  pendingBuyUuid   String?
+  pendingBuyPrice  Float?
+  sellGrossKrw     Float?   // 대기 주문 체결 뒤 손익 재계산용 매도 대금·수수료
+  sellFeeKrw       Float?
+  baseBuyFilled    Float?   // 대기 주문을 걸기 전 즉시 체결된 매수분
+  baseBuyGrossKrw  Float?
+  baseBuyFeeKrw    Float?
 
   @@index([userId, createdAt])
+  @@index([pendingBuyUuid])
   @@map("arb_reclaim_trades")
 }
 

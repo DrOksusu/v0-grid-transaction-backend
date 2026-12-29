@@ -72,6 +72,15 @@ export interface ExchangeLeg {
   ): Promise<{ filledQty: number; grossKrw: number; feeKrw: number } | null>;
 
   /**
+   * 일반 지정가 매수 — 체결될 때까지 호가에 남는다. 주문 ID 반환 (#154 되돌림 대기 주문).
+   * buyGtc와 달리 가격을 정수로 내리지 않는다(1원 미만 호가 코인).
+   */
+  buyLimitResting?(symbol: string, quantity: number, price: number): Promise<string | null>;
+
+  /** 주문 상태 조회 — open=false면 체결 완료 또는 취소로 닫힌 주문. 확정할 수 없으면 던진다 (#154) */
+  getOrderState?(orderId: string): Promise<{ open: boolean; filledQty: number; grossKrw: number; feeKrw: number }>;
+
+  /**
    * GTC 지정가 매수. 미체결 시 주문 유지. 주문 ID 반환. null = 주문 실패.
    * @param price 단가(KRW)
    */
@@ -251,6 +260,27 @@ export class UpbitLeg implements ExchangeLeg {
     if (filledQty === 0) return null;
     return {
       filledQty,
+      grossKrw: extractKrw(order),
+      feeKrw: parseFloat(order.paid_fee || '0'),
+    };
+  }
+
+  /** 일반 지정가 매수 — 체결될 때까지 호가에 남는다 (#154) */
+  async buyLimitResting(symbol: string, quantity: number, price: number): Promise<string | null> {
+    const resp = await this.upbit.placeLimitOrder(`KRW-${symbol}`, 'bid', {
+      price: price.toFixed(8).replace(/\.?0+$/, ''),
+      volume: String(quantity),
+    });
+    return resp?.uuid ?? null;
+  }
+
+  /** 주문 상태 조회 — done·cancel이면 닫힌 주문 (#154) */
+  async getOrderState(orderId: string): Promise<{ open: boolean; filledQty: number; grossKrw: number; feeKrw: number }> {
+    const order: any = await this.upbit.getOrder(orderId);
+    if (!order?.state) throw new Error('업비트 주문 상태 조회 실패');
+    return {
+      open: order.state !== 'done' && order.state !== 'cancel',
+      filledQty: parseFloat(order.executed_volume || '0'),
       grossKrw: extractKrw(order),
       feeKrw: parseFloat(order.paid_fee || '0'),
     };

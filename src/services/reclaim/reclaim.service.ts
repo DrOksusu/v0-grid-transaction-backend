@@ -13,7 +13,7 @@ import { selectReclaimTargets } from './target-selector';
 import { shouldReclaim, RECLAIM_FEE_BPS } from './net';
 import { computeReclaimQty } from './sizing';
 import { checkReclaimGate } from './gate';
-import { executeReclaim } from './executor';
+import { executeReclaim, summarizeReclaim } from './executor';
 
 const UPBIT_BUY_FEE_BPS = 5;
 const MIN_ORDER_KRW = 5000;
@@ -99,10 +99,54 @@ class ReclaimService {
     return new Set(rows.map((r) => r.symbol));
   }
 
+  /**
+   * 업비트에 걸어 둔 대기 매수 주문의 체결을 확인해 기록을 갱신한다 (#154).
+   * 전량 체결 → 체결로 마감, 일부 체결 → 수량·손익만 갱신, 업비트에서 취소됨 → 그때까지 체결분으로 마감.
+   */
+  private async settlePendingBuys(userId: number): Promise<void> {
+    const rows = await mainPrisma.arbReclaimTrade.findMany({ where: { userId, pendingBuyUuid: { not: null } } });
+    if (rows.length === 0) return;
+    const { upbit } = await this.getLegs(userId);
+    if (!upbit.getOrderState) return;
+    for (const row of rows) {
+      try {
+        const o = await upbit.getOrderState(row.pendingBuyUuid!);
+        const buyFilled = (row.baseBuyFilled ?? 0) + o.filledQty;
+        if (o.open && Math.abs(buyFilled - row.buyFilled) < 1e-8) continue; // 변화 없음
+        const s = summarizeReclaim(
+          { filledQty: row.sellFilled, grossKrw: row.sellGrossKrw ?? 0, feeKrw: row.sellFeeKrw ?? 0 },
+          { filledQty: buyFilled, grossKrw: (row.baseBuyGrossKrw ?? 0) + o.grossKrw, feeKrw: (row.baseBuyFeeKrw ?? 0) + o.feeKrw },
+        );
+        const tail = o.open
+          ? `업비트 대기 주문 ${row.pendingBuyPrice}원`
+          : s.status === 'filled' ? '대기 주문 체결' : `대기 주문 취소 | 미매수 현금 ${Math.round(s.unmatchedKrw)}원`;
+        await mainPrisma.arbReclaimTrade.update({
+          where: { id: row.id },
+          data: {
+            buyFilled,
+            grossKrw: Math.round(s.netKrw + s.feeKrw), feeKrw: Math.round(s.feeKrw), netKrw: Math.round(s.netKrw),
+            status: o.open ? 'partial' : s.status,
+            note: `sell ${row.sellFilled}/buy ${buyFilled} | ${tail}`,
+            ...(o.open ? {} : { pendingBuyUuid: null }),
+          },
+        });
+        if (!o.open) console.log(`[Reclaim] ${row.symbol} #${row.id} 대기 주문 마감: ${s.status} net ${Math.round(s.netKrw)}`);
+      } catch (e: any) {
+        console.error(`[Reclaim] ${row.symbol} #${row.id} 대기 주문 확인 실패:`, e?.message);
+      }
+    }
+  }
+
   /** 에이전트가 주기 호출. 게이트 통과 시 대상 스캔 → 순차익≥임계 → 사이징 → 집행 → 기록. */
   async scanOnce(): Promise<void> {
     const userId = await this.adminUserId();
     if (userId == null) return;
+    // 대기 주문 확인은 되돌림이 꺼져 있거나 한도에 걸려도 돈다 (#154)
+    try {
+      await this.settlePendingBuys(userId);
+    } catch (e: any) {
+      console.error('[Reclaim] 대기 주문 확인 실패:', e?.message);
+    }
     const cfg = await this.getConfig(userId);
     const usage = await this.todayUsage(userId);
     const gate = checkReclaimGate({
@@ -159,6 +203,11 @@ class ReclaimService {
             sellFilled: r.sellFilled, buyFilled: r.buyFilled,
             grossKrw: Math.round(r.netKrw + r.feeKrw), feeKrw: Math.round(r.feeKrw), netKrw: Math.round(r.netKrw),
             status: r.status, note: r.note,
+            ...(r.pendingBuy ? {
+              pendingBuyUuid: r.pendingBuy.orderId, pendingBuyPrice: r.pendingBuy.price,
+              sellGrossKrw: r.sellGrossKrw, sellFeeKrw: r.sellFeeKrw ?? 0,
+              baseBuyFilled: r.buyFilled, baseBuyGrossKrw: r.buyGrossKrw, baseBuyFeeKrw: r.buyFeeKrw ?? 0,
+            } : {}),
           },
         });
         console.log(`[Reclaim] ${sym} ${r.status} net ${Math.round(r.netKrw)} (${r.note})`);

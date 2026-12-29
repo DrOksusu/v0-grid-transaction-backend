@@ -23,6 +23,31 @@ export interface ReclaimExecResult {
   unmatchedKrw: number; // 팔고 못 산 수량의 매도 순대금(현금 보유)
   status: 'filled' | 'partial' | 'failed';
   note: string;
+  sellFeeKrw?: number;  // 매도 수수료 전체 — 대기 주문 체결 뒤 손익 재계산용 (#154)
+  buyFeeKrw?: number;   // 즉시 체결된 매수 수수료
+  pendingBuy?: { orderId: string; price: number; qty: number }; // 못 산 수량을 걸어 둔 업비트 지정가 매수 (#154)
+}
+
+type Fill = { filledQty: number; grossKrw: number; feeKrw: number };
+
+/**
+ * 매도·매수 체결로 왕복분 손익과 상태를 계산한다. 대기 주문이 나중에 체결됐을 때도 같은 식으로 다시 계산한다 (#154).
+ */
+export function summarizeReclaim(sell: Fill, buy: Fill): {
+  feeKrw: number; netKrw: number; unmatchedKrw: number; status: 'filled' | 'partial';
+} {
+  // 손익은 실제 왕복분(매수된 수량 비율)만 — 팔고 못 산 금액은 현금으로 남았을 뿐 이익이 아니다
+  const matchedRatio = Math.min(1, buy.filledQty / sell.filledQty);
+  const feeKrw = sell.feeKrw * matchedRatio + buy.feeKrw;
+  const netKrw = sell.grossKrw * matchedRatio - buy.grossKrw - feeKrw;
+  const unmatchedKrw = (sell.grossKrw - sell.feeKrw) * (1 - matchedRatio);
+  // 거래소 수량 정밀도(코인별 소수자릿수 반올림)와 수수료 코인차감 때문에 매수량이 매도량과
+  // 비트 단위로 똑같을 일은 거의 없다. 절대 일치(EPS)로 보면 사실상 전량 되돌린 건도 전부 '부분'이 됨.
+  // → 상대 허용오차 0.5% 이내면 '체결'(전량 되돌림)로 간주. 진짜 부분체결(gap 큰 경우)만 '부분'.
+  const relGap = sell.filledQty > EPS ? Math.abs(sell.filledQty - buy.filledQty) / sell.filledQty : 1;
+  const balanced = relGap < BALANCED_REL_TOL;
+  const status = buy.filledQty > EPS && balanced ? 'filled' : 'partial'; // 매도는 됐으므로 failed 아님(현금 보유)
+  return { feeKrw, netKrw, unmatchedKrw, status };
 }
 
 const EPS = 1e-8;
@@ -42,6 +67,7 @@ const MIN_ORDER_KRW = 5000; // 업비트 최소 주문금액 — 남은 예산�
  * 업비트 매수는 본전가 지정가 IOC — 최유리(best) IOC는 1호가만 체결해 그 줄 물량이 줄면 부분체결이 됐다(#141).
  * 본전가 이내 여러 호가를 체결하고, 본전가가 현재 호가보다 낮으면 호가에 예산 한도 수량만 주문한다.
  * 매수가 모자라면 남은 수량을 남은 예산의 본전가로 짧게 재시도한다 — 호가가 잠깐 밀려 0체결되는 경우 회수(#145).
+ * 그래도 남으면 그 수량을 본전가 일반 지정가로 걸어 두고 끝낸다 — 체결 확인은 reclaim.service가 주기적으로 한다(#154).
  */
 export async function executeReclaim(i: ReclaimExecInput): Promise<ReclaimExecResult> {
   // 1) 빗썸 매도 먼저
@@ -67,6 +93,8 @@ export async function executeReclaim(i: ReclaimExecInput): Promise<ReclaimExecRe
   // 불균형 한도가 이 노출을 모르고 같은 매도를 반복한다(11-09 NEAR 4회). 미체결로 보고 partial 결과로 반환.
   let buyRes: Awaited<ReturnType<ExchangeLeg['buyIoc']>> = null;
   let buyErr = '';
+  let pendingBuy: ReclaimExecResult['pendingBuy'];
+  let restErr = '';
   try {
     if (i.upbitLeg.buyLimitIoc) {
       const spendBeforeFee = spendableKrw / (1 + buyFeeBps / 10000);
@@ -92,6 +120,19 @@ export async function executeReclaim(i: ReclaimExecInput): Promise<ReclaimExecRe
           buyRes = acc; // 재시도 중 예외가 나도 앞서 체결된 수량은 남는다
         }
       }
+      // 즉시 체결로 못 산 수량은 본전가 지정가로 걸어 둔다 (#154). IOC가 예외로 끝난 경우는 여기 오지 않는다(체결 상태 불명).
+      const remQty = Math.floor((sell.filledQty - acc.filledQty) * 1e8) / 1e8;
+      const remSpend = spendBeforeFee - acc.grossKrw;
+      if (i.upbitLeg.buyLimitResting && remQty / sell.filledQty >= BALANCED_REL_TOL && remSpend >= MIN_ORDER_KRW) {
+        const price = toUpbitTick(remSpend / remQty, 'floor');
+        try {
+          const orderId = await i.upbitLeg.buyLimitResting(i.symbol, remQty, price);
+          if (orderId) pendingBuy = { orderId, price, qty: remQty };
+        } catch (e: any) {
+          restErr = String(e?.message ?? e).slice(0, 200);
+          console.error(`[Reclaim] ${i.symbol} 업비트 대기 주문 실패:`, restErr);
+        }
+      }
     } else {
       buyRes = await i.upbitLeg.buyIoc(i.symbol, sell.filledQty, i.upbitAsk, budget);
     }
@@ -101,23 +142,16 @@ export async function executeReclaim(i: ReclaimExecInput): Promise<ReclaimExecRe
   }
   const buy = buyRes ?? { filledQty: 0, grossKrw: 0, feeKrw: 0 };
 
-  // 손익은 실제 왕복분(매수된 수량 비율)만 — 팔고 못 산 금액은 현금으로 남았을 뿐 이익이 아니다
-  const matchedRatio = Math.min(1, buy.filledQty / sell.filledQty);
-  const feeKrw = sell.feeKrw * matchedRatio + buy.feeKrw;
-  const netKrw = sell.grossKrw * matchedRatio - buy.grossKrw - feeKrw;
-  const unmatchedKrw = (sell.grossKrw - sell.feeKrw) * (1 - matchedRatio);
-  // 거래소 수량 정밀도(코인별 소수자릿수 반올림)와 수수료 코인차감 때문에 매수량이 매도량과
-  // 비트 단위로 똑같을 일은 거의 없다. 절대 일치(EPS)로 보면 사실상 전량 되돌린 건도 전부 '부분'이 됨.
-  // → 상대 허용오차 0.5% 이내면 '체결'(전량 되돌림)로 간주. 진짜 부분체결(gap 큰 경우)만 '부분'.
-  const relGap = sell.filledQty > EPS ? Math.abs(sell.filledQty - buy.filledQty) / sell.filledQty : 1;
-  const balanced = relGap < BALANCED_REL_TOL;
-  const status: ReclaimExecResult['status'] =
-    buy.filledQty > EPS && balanced ? 'filled' : 'partial'; // 매도는 됐으므로 failed 아님(현금 보유)
+  const { feeKrw, netKrw, unmatchedKrw, status } = summarizeReclaim(sell, buy);
+  const tail = pendingBuy
+    ? ` | 업비트 대기 주문 ${pendingBuy.price}원`
+    : status === 'partial' ? ` | 미매수 현금 ${Math.round(unmatchedKrw)}원` : '';
 
   return {
     sellFilled: sell.filledQty, buyFilled: buy.filledQty,
     sellGrossKrw: sell.grossKrw, buyGrossKrw: buy.grossKrw,
     feeKrw, netKrw, unmatchedKrw, status,
-    note: `sell ${sell.filledQty}/buy ${buy.filledQty}${status === 'partial' ? ` | 미매수 현금 ${Math.round(unmatchedKrw)}원` : ''}${buyErr ? ` | buyErr=${buyErr}` : ''}`,
+    sellFeeKrw: sell.feeKrw, buyFeeKrw: buy.feeKrw, pendingBuy,
+    note: `sell ${sell.filledQty}/buy ${buy.filledQty}${tail}${buyErr ? ` | buyErr=${buyErr}` : ''}${restErr ? ` | 대기 주문 실패=${restErr}` : ''}`,
   };
 }
